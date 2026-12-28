@@ -1,11 +1,22 @@
 # FlashAttention on Apple Silicon (MPS) — Status
 
-**Phase 1 complete (correctness) · Phase 3a complete (batched decode +
-batched varlen) · Phase 3b complete (split lse forward + SDPA-powered
-backward) · Phase 3c complete (skip the lse when nothing can read it —
-public FA2 inference now within ~1.2× of raw SDPA).** This is the honesty
-document: what works, what is degraded, what raises. An honest ❌ beats an
-optimistic ✅ that lies.
+The MPS backend tracks upstream `928cdea`. The [installation steps](../../README.md#apple-silicon-metalmps-support)
+cover both packages. On macOS the root wheel uses the MPS build of PyTorch
+and skips the CUDA extension and submodules.
+
+## December 2026 update
+
+- FA4 accepts `None` or `-1` for an unbounded side of a local window. Other
+  negative offsets can select earlier or later keys. An empty interval masks
+  every key. The MPS adapter uses the same resolver as the CUDA path.
+- FA4 now differentiates the per-head sink logit through both output and
+  log-sum-exp (LSE). Each query chunk contributes to an fp32 gradient.
+  If a real query has no visible keys, the output is zero and LSE equals the
+  sink logit when supplied. Unused query slots always have LSE of `-inf`.
+- FA2 and FA4 preserve the gradient connection for empty packed queries.
+  FA2 checks the length of `cache_batch_idx` before indexing or writing the cache.
+- Explicit FA4 CUDA kernel configs and quantization scales raise
+  `NotImplementedError`. Scheduler hints have no effect on MPS.
 
 ## What this is
 
@@ -30,13 +41,9 @@ arriving through lse. Both public seams are thin adapters over that core:
 | **FA2** — what third-party code imports | `from flash_attn import flash_attn_func, flash_attn_varlen_func, flash_attn_qkvpacked_func, …, flash_attn_with_kvcache` | `flash_attn/mps/fa2_backend.py` (implements the five-function `flash_attn_2_cuda` ABI: `fwd`, `bwd`, `varlen_fwd`, `varlen_bwd`, `fwd_kvcache`) |
 | **FA4** — the modern API                | `from flash_attn.cute import flash_attn_func, flash_attn_varlen_func`                                                   | `flash_attn/mps/fa4_backend.py` (dispatch above the autograd.Function; autograd provides the backward)                                          |
 
-**Correctness first; speed is Phase 2.** Nothing here is fused. If you need
-CUDA-class throughput today, this backend is not it — what it gives you is
-_correct numbers and correct gradients_ through the unmodified public API.
-
 ## The one deliberate behavioral divergence: masked-row `lse`
 
-For rows whose keys are **all masked out** (e.g. causal with
+For rows **without a sink** whose keys are **all masked out** (e.g. causal with
 `seqlen_q > seqlen_k`, or a narrow sliding window), the two generations of
 CUDA kernels genuinely disagree, and each MPS seam matches _its own_
 generation:
@@ -82,7 +89,7 @@ appears anywhere, forward or backward. Pinned by
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | forward + backward, fp16 / bf16 / fp32                                                                                                                                                        | ✅ / 🟡 | same core, same caveats: split forward + SDPA-powered Q-chunked recompute backward for fp16/bf16 (Phase 3b), manual recompute otherwise |
 | `(out, lse)` 2-tuple contract (also when `return_lse=False` → `(out, None)`)                                                                                                                  | ✅      |                                                                                                                                         |
-| causal, GQA/MQA, `window_size` (None = infinite; genuinely negative windows honored; the `left + right < 0` collapse quirk reproduced via the interface's own `_resolve_causal_local_window`) | ✅      |                                                                                                                                         |
+| causal, GQA/MQA, `window_size` (None or -1 = unbounded, other negative values are offsets) | ✅      |                                                                                                                                         |
 | softcap, `learnable_sink`, custom `softmax_scale`                                                                                                                                             | ✅      |                                                                                                                                         |
 | gradients through `lse` (dlse)                                                                                                                                                                | ✅      | the dispatch sits above the autograd.Function; `MPSFlashAttnFunc` propagates dlse                                                       |
 | varlen: packed 3D + `cu_seqlens_{q,k}` (± `seqused_{q,k}` caps)                                                                                                                               | 🟡      | batched by default with the Phase-3a driver (per-sequence loop kept for skew); `lse` is `(nheads, total_q)`                             |
@@ -178,7 +185,23 @@ appears anywhere, forward or backward. Pinned by
   large-spread logits SDPA's tiny attention weights carry ~30% relative
   error, so lse recovered from them was off by 0.26. Gates work.
 
-## Verification (how we know)
+## Verification
+
+On macOS with PyTorch 2.16.0 and Python 3.12, 955 CPU/MPS tests passed,
+followed by two additional regression cases for sink gradients on padded
+batches. The following upstream FA2 selection also passed all 109 cases.
+Run from the repository root after installing both packages and pytest.
+
+```sh
+python -m pytest -q tests/mps
+FLASH_ATTN_TEST_DEVICE=mps python -m pytest -q \
+  tests/test_flash_attn.py::test_flash_attn_zero_seqlen_q \
+  tests/test_flash_attn.py::test_flash_attn_zero_seqlen_k \
+  tests/test_flash_attn.py::test_flash_attn_kvcache_leftpad_no_seqlens \
+  tests/test_flash_attn.py::test_flash_attn_kvcache_cache_batch_idx_length
+```
+
+### Earlier verification
 
 - `tests/mps/` totals **948 passed** as of Phase 3c (947 pre-existing +
   the `need_lse` gate pin `test_fa2_seam.py::test_fa2_need_lse_gate`;
@@ -237,5 +260,3 @@ appears anywhere, forward or backward. Pinned by
 - Making `flash_attn/cute/` CuTe kernels compile for Metal (impossible).
 - Bit-exact parity with CUDA kernels (different hardware, different reduction
   order; parity is defined by the error-budget assertions above).
-- Speed. That is Phase 2 (benchmark torch-SDPA vs MLX vs
-  `metal-flash-attention` before writing any Metal).

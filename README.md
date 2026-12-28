@@ -166,47 +166,45 @@ FlashAttention-2 with CUDA currently supports:
 
 ### Apple Silicon (Metal/MPS) Support
 
-> This is a fork-only feature, not present upstream.
+This fork supports the FlashAttention-2 and FlashAttention-4 Python APIs on
+Apple Silicon Macs through PyTorch MPS. Install both packages from the root of
+this checkout using an environment with Python 3.10 or later.
 
-FlashAttention-2's Python API works on M-series Macs through a PyTorch/MPS backend. It is
-selected automatically when the CUDA extension is unavailable and MPS is (override with
-`FLASH_ATTENTION_BACKEND={cuda,mps,triton}`):
+```sh
+python -m pip install torch einops packaging wheel 'setuptools>=75' 'setuptools-scm>=8'
+python -m pip install --no-build-isolation . ./flash_attn/cute
+```
+
+The root package provides FA2 and the shared MPS backend. The second package
+adds the FA4 interface. Neither build needs a CUDA toolkit on a Mac with an
+MPS-enabled PyTorch build.
 
 ```python
 import torch
-from flash_attn import flash_attn_func            # no CUDA required on macOS
+from flash_attn import flash_attn_func
+from flash_attn.cute import flash_attn_func as flash_attn_4
 
-q, k, v = (torch.randn(2, 4096, 8, 64, dtype=torch.float16, device="mps") for _ in range(3))
-out = flash_attn_func(q, k, v, causal=True)       # forward and backward both work
+q, k, v = (torch.randn(2, 512, 8, 64, dtype=torch.float16, device="mps",
+                      requires_grad=True) for _ in range(3))
+out = flash_attn_func(q, k, v, causal=True)
+out.float().square().mean().backward()
+out4, lse = flash_attn_4(q, k, v, causal=True, return_lse=True)
 ```
 
-**Requirements:** macOS on Apple Silicon, PyTorch with MPS. No CUDA toolkit, no `nvcc`, no
-compilation step.
+FA2 selects MPS automatically when the CUDA extension is unavailable and MPS
+is available. Set `FLASH_ATTENTION_BACKEND=mps` to force it. FA4 dispatches
+by tensor device. Both use PyTorch scaled dot product attention when possible
+and a chunked implementation for features such as softcap. FA4 supports
+gradients through `learnable_sink` and the returned log-sum-exp.
 
-**What you get.** Attention is computed with PyTorch ops on the Metal backend rather than a
-fused kernel. Inference runs at roughly **1.05–1.15× the cost of raw
-`F.scaled_dot_product_attention`** — effectively the ceiling available to any torch-level
-implementation on this hardware. Training works and is memory-flat (the backward recomputes
-rather than storing the score matrix), which makes it the only path here that trains at 16k+
-context. Supported: causal, sliding-window/local, softcap, ALiBi, learnable sink, GQA/MQA,
-varlen, and the KV cache.
+Limitations include dropout, paged KV, rotary embedding inside the KV cache,
+CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,
+MLA and `torch.compile` capture. With zero dropout, FA2's
+`return_attn_probs=True` returns a real log-sum-exp and an empty dropout mask.
 
-**What is not supported** — these raise a clear `NotImplementedError` rather than returning
-wrong numbers: dropout (CUDA's Philox RNG cannot be bit-matched, and an unreproducible mask
-would silently corrupt the recompute backward), paged KV (`block_table`), rotary-in-KV-cache,
-`return_attn_probs`'s `S_dmask`, and `torch.compile` capture.
-
-**The FlashAttention-4 (`flash_attn.cute`) API also works on macOS** — `flash_attn_func` and
-`flash_attn_varlen_func` route to the same MPS backend and return the usual `(out, lse)`.
-What does _not_ exist on Apple Silicon is FA4's actual CuTeDSL machinery: those kernels
-compile to NVIDIA PTX, and `nvidia-cutlass-dsl` ships Linux-only wheels, so the FA4-specific
-features that live in the kernels (`score_mod`/`mask_mod`, block-sparsity, paged KV, MLA)
-raise `NotImplementedError`.
-
-Full feature matrix, benchmarks, and design notes: [`docs/apple_silicon/`](docs/apple_silicon/)
-— [`MPS_STATUS.md`](docs/apple_silicon/MPS_STATUS.md) (what works),
-[`BENCHMARKS.md`](docs/apple_silicon/BENCHMARKS.md) (numbers + methodology),
-[`PORT_PLAN.md`](docs/apple_silicon/PORT_PLAN.md) (how it was built).
+See the [feature matrix](docs/apple_silicon/MPS_STATUS.md),
+[benchmarks](docs/apple_silicon/BENCHMARKS.md) and
+[port history](docs/apple_silicon/PORT_PLAN.md).
 
 ### AMD ROCm Support
 
@@ -241,6 +239,21 @@ cd flash-attention
 FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" pip install --no-build-isolation .
 ```
 
+Installing the bundled `third_party/aiter` replaces an existing Triton with an aiter-compatible one.
+On a ROCm PyTorch image, whose Triton is matched to its PyTorch and ROCm versions, set
+`AITER_USE_SYSTEM_TRITON=1` to keep that Triton instead:
+```sh
+cd flash-attention
+FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" AITER_USE_SYSTEM_TRITON=1 pip install --no-build-isolation .
+```
+
+To build against an `aiter` that is already installed, instead of building the bundled
+`third_party/aiter` submodule:
+```sh
+cd flash-attention
+FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" FLASH_ATTENTION_USE_SYSTEM_AITER="TRUE" pip install --no-build-isolation .
+```
+
 To use a specific aiter commit (e.g., for testing or development):
 
 ```sh
@@ -257,7 +270,7 @@ FLASH_ATTENTION_TRITON_AMD_ENABLE="TRUE" pytest tests/test_flash_attn_triton_amd
 
 The Triton backend uses a default kernel configuration optimized for determinism and reasonable performance across workloads. For peak throughput, enable `FLASH_ATTENTION_TRITON_AMD_AUTOTUNE="TRUE"` to search for optimal settings, which incurs a one-time warmup cost.
 
-Alternativly, if _not_ autotuning, `FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON` may be used to set a single triton config overriding the hardcoded defaults for `attn_fwd`. E.g.
+Alternatively, if _not_ autotuning, `FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON` may be used to set a single triton config overriding the hardcoded defaults for `attn_fwd`. E.g.
 
 ```sh
 FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON='{"BLOCK_M":128,"BLOCK_N":64,"waves_per_eu":1,"PRE_LOAD_V":false,"num_stages":1,"num_warps":8}'

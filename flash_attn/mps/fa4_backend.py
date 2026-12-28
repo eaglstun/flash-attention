@@ -10,16 +10,16 @@ Contract preserved from the CUDA path:
 
 - Both functions always return an ``(out, lse)`` 2-tuple; ``lse`` is ``None``
   when ``return_lse=False``.
-- ``lse`` is fp32; fully-masked rows get ``-inf`` — the core's native
-  convention IS the FA4/CuTe convention (flash_attn/cute/softmax.py:225), so
-  unlike the FA2 adapter no sign flip happens here.
+- ``lse`` is fp32. With no visible keys it equals the sink logit if supplied,
+  otherwise ``-inf``. Unused query positions always get ``-inf``.
 - causal/local/window resolution reuses the interface's own
-  ``_resolve_causal_local_window`` (flash_attn/cute/interface.py), including
-  its ``left + right < 0`` collapse quirk — one source of truth, not a copy.
+  ``_resolve_causal_local_window`` (flash_attn/cute/interface.py), where -1 is unbounded
+  and other negative values are offsets.
 - Perf-only knobs (``num_splits``, ``pack_gqa``, ``deterministic``,
-  ``min_seqlen_k``, ``max_seqlen_*``) are accepted and ignored.
+  ``min_seqlen_k``, ``max_seqlen_*`` and CUDA scheduling hints) are ignored.
 - Genuinely unimplementable features (cute-typed ``score_mod``/``mask_mod``
-  callables, block sparsity, paged KV, MLA ``qv``, ``gather_kv_indices``)
+  callables, block sparsity, paged KV, MLA ``qv``, ``gather_kv_indices``, CUDA
+  kernel configs and quantization scales)
   raise ``NotImplementedError`` naming the feature.
 """
 
@@ -43,7 +43,11 @@ def _unsupported(feature):
 
 def _reject_unsupported(**features):
     for name, value in features.items():
-        if isinstance(value, (tuple, list)) and len(value) == 0:
+        if (
+            name in ("aux_tensors", "aux_scalars")
+            and isinstance(value, (tuple, list))
+            and not value
+        ):
             continue  # empty aux containers are as good as absent
         if value is not None:
             _unsupported(name)
@@ -57,24 +61,6 @@ def _resolve_window(causal, window_size):
         causal, window_size[0], window_size[1]
     )
     return causal, (left, right)
-
-
-def _zero_kv_result(q, k, v, head_dim_v, return_lse):
-    """seqlen_k == 0: out = 0, lse = -inf (mirrors interface.py's early exit),
-    graph-connected so autograd sees zero (not missing) gradients."""
-    batch, seqlen_q, nheads, _ = q.shape
-    hook = (
-        0.0 * (q.sum() + k.sum() + v.sum())
-        if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
-        else 0.0
-    )
-    out = q.new_zeros((batch, seqlen_q, nheads, head_dim_v)) + hook
-    lse = (
-        torch.full((batch, nheads, seqlen_q), float("-inf"), dtype=torch.float32, device=q.device)
-        if return_lse
-        else None
-    )
-    return out, lse
 
 
 def fa4_mps_flash_attn_func(
@@ -99,9 +85,13 @@ def fa4_mps_flash_attn_func(
     block_sparse_tensors=None,
     block_sparse_tensors_bwd=None,
     return_lse: bool = False,
+    config=None,
+    scales=None,
 ):
     """MPS twin of flash_attn.cute.interface.flash_attn_func. Returns (out, lse)."""
     _reject_unsupported(
+        config=config,
+        scales=scales,
         qv=qv,
         gather_kv_indices=gather_kv_indices,
         score_mod=score_mod,
@@ -113,8 +103,6 @@ def fa4_mps_flash_attn_func(
         block_sparse_tensors_bwd=block_sparse_tensors_bwd,
     )
     causal, window = _resolve_window(causal, window_size)
-    if k.shape[1] == 0:
-        return _zero_kv_result(q, k, v, v.shape[-1], return_lse)
     return mps_flash_attn_func(
         q,
         k,
@@ -157,6 +145,8 @@ def fa4_mps_flash_attn_varlen_func(
     aux_tensors=None,
     aux_scalars=None,
     return_lse: bool = False,
+    config=None,
+    scales=None,
 ):
     """MPS twin of flash_attn.cute.interface.flash_attn_varlen_func.
 
@@ -166,6 +156,8 @@ def fa4_mps_flash_attn_varlen_func(
     seqlen_q) for batched q.
     """
     _reject_unsupported(
+        config=config,
+        scales=scales,
         qv=qv,
         gather_kv_indices=gather_kv_indices,
         page_table=page_table,
@@ -185,8 +177,6 @@ def fa4_mps_flash_attn_varlen_func(
         and seqused_k is None
     ):
         # No varlen metadata at all: this is dense attention.
-        if k.shape[1] == 0:
-            return _zero_kv_result(q, k, v, v.shape[-1], return_lse)
         return mps_flash_attn_func(
             q,
             k,

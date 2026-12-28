@@ -465,6 +465,8 @@ def fwd_kvcache(
             "Apply rotary embeddings to q/k before calling flash_attn_with_kvcache. ",
         )
     batch, seqlen_q, nheads_q, _ = q.shape
+    if cache_batch_idx is not None and cache_batch_idx.shape != (batch,):
+        raise RuntimeError(f"cache_batch_idx must have shape ({batch},)")
     seqlen_cache = k_cache.shape[1]
     head_dim_v = v_cache.shape[-1]
     seqlen_new = k.shape[1] if k is not None else 0

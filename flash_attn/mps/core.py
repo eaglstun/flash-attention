@@ -798,9 +798,9 @@ def _attention_backward_chunked(
     seqused_k: Optional[torch.Tensor] = None,
     key_leftpad: Optional[torch.Tensor] = None,
     q_chunk_size: int = _Q_CHUNK_SIZE_BWD,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Memory-flat Q-chunked recompute backward (the flash-attention backward
-    in torch ops). Returns ``(dq, dk, dv)`` in the input dtypes.
+    in torch ops). Returns ``(dq, dk, dv, dsink)`` in the input dtypes.
 
     Two recompute strategies per chunk (Phase 3b):
 
@@ -825,6 +825,18 @@ def _attention_backward_chunked(
     batch, seqlen_q, nheads_q, head_dim = q.shape
     seqlen_k = k.shape[1]
     device = q.device
+    # With no keys the only possible logit is the sink. Its LSE derivative
+    # is one on each real query row and zero on padding.
+    need_dsink = learnable_sink is not None and learnable_sink.requires_grad
+    if seqlen_k == 0:
+        dsink = torch.zeros_like(learnable_sink) if need_dsink else None
+        if need_dsink and dlse is not None:
+            if seqused_q is not None:
+                rows = torch.arange(seqlen_q, device=device)
+                dlse = dlse.masked_fill(rows >= seqused_q[:, None, None], 0)
+            dsink = dlse.sum(dim=(0, 2)).to(learnable_sink.dtype)
+        return torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v), dsink
+
     if softmax_scale is None:
         softmax_scale = head_dim ** (-0.5)
     window_size = _window_ints(window_size)
@@ -877,6 +889,13 @@ def _attention_backward_chunked(
 
     k_leaf = k.detach().float().requires_grad_()
     v_leaf = v.detach().float().requires_grad_()
+    sink_leaf = learnable_sink
+    dsink = None
+    if need_dsink:
+        # Share one fp32 leaf across recomputations. Round only after summing
+        # gradients from every query chunk, just as for dK and dV.
+        sink_leaf = learnable_sink.detach().float().requires_grad_()
+        dsink = torch.zeros_like(sink_leaf)
     dq_chunks = []
     dk_acc = torch.zeros(k.shape, dtype=torch.float32, device=k.device)
     dv_acc = torch.zeros(v.shape, dtype=torch.float32, device=v.device)
@@ -991,7 +1010,7 @@ def _attention_backward_chunked(
                     window_size=window_size,
                     softcap=softcap,
                     alibi_slopes=alibi_slopes,
-                    learnable_sink=learnable_sink,
+                    learnable_sink=sink_leaf,
                     seqused_q=seqused_q,
                     seqused_k=seqused_k,
                     key_leftpad=key_leftpad,
@@ -1003,9 +1022,13 @@ def _attention_backward_chunked(
             if dlse is not None:
                 outputs = outputs + (lse_chunk,)
                 grad_outputs = grad_outputs + (dlse[:, :, row_start:row_end],)
-            dq_chunk, dk_chunk, dv_chunk = torch.autograd.grad(
-                outputs, (q_chunk_leaf, k_leaf, v_leaf), grad_outputs
-            )
+            inputs = (q_chunk_leaf, k_leaf, v_leaf)
+            if dsink is not None:
+                inputs += (sink_leaf,)
+            grads = torch.autograd.grad(outputs, inputs, grad_outputs)
+            dq_chunk, dk_chunk, dv_chunk = grads[:3]
+            if dsink is not None:
+                dsink += grads[3]
         dq_chunks.append(dq_chunk)
         dk_acc += dk_chunk.float()
         dv_acc += dv_chunk.float()
@@ -1013,7 +1036,9 @@ def _attention_backward_chunked(
         dq = torch.cat(dq_chunks, dim=1)
     else:
         dq = torch.zeros((batch, 0, nheads_q, head_dim), device=device)
-    return dq.to(q.dtype), dk_acc.to(k.dtype), dv_acc.to(v.dtype)
+    if dsink is not None:
+        dsink = dsink.to(learnable_sink.dtype)
+    return dq.to(q.dtype), dk_acc.to(k.dtype), dv_acc.to(v.dtype), dsink
 
 
 class MPSFlashAttnFunc(torch.autograd.Function):
@@ -1131,7 +1156,7 @@ class MPSFlashAttnFunc(torch.autograd.Function):
             dout = q.new_zeros((q.shape[0], q.shape[1], q.shape[2], v.shape[-1]))
         if dlse is not None and dlse.numel() == 0:
             dlse = None  # the need_lse=False placeholder output
-        dq, dk, dv = _attention_backward_chunked(
+        dq, dk, dv, dsink = _attention_backward_chunked(
             dout,
             dlse,
             q,
@@ -1148,7 +1173,7 @@ class MPSFlashAttnFunc(torch.autograd.Function):
             key_leftpad=key_leftpad,
             q_chunk_size=ctx.q_chunk_size,
         )
-        return (dq, dk, dv) + (None,) * 13
+        return (dq, dk, dv) + (None,) * 5 + (dsink,) + (None,) * 7
 
 
 def _sdpa_bshd(

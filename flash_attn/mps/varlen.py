@@ -464,10 +464,13 @@ def _varlen_looped(
     head_dim_v = v.shape[-1]
     neg_inf = float("-inf")
 
-    # 0.0 * (sum of inputs): keeps zero-filled outputs (empty-key sequences,
-    # padding rows) connected to the autograd graph so torch.autograd.grad
-    # never sees an unused input, while contributing exactly zero gradient.
-    zero_hook = 0.0 * (q.sum() + k.sum() + v.sum()) if torch.is_grad_enabled() else 0.0
+    # Keep empty and padded sequences connected to autograd. Summing empty
+    # slices avoids reading unused (potentially nonfinite) inputs.
+    zero_hook = 0.0
+    if torch.is_grad_enabled():
+        for t in (q, k, v, learnable_sink):
+            if t is not None and t.requires_grad:
+                zero_hook = zero_hook + t[:0].sum().to(q.dtype)
 
     out_pieces = []  # (1, n, nheads_q, head_dim_v) per piece, packed order
     lse_pieces = []  # (1, nheads_q, n) fp32 per piece
@@ -479,12 +482,14 @@ def _varlen_looped(
             q_i = _slice_seq(q, i, q_starts[i], n_q)
             n_k = k_used[i]
             if n_k == 0:
-                # No visible keys: out = 0, lse = -inf (matches the core's
-                # fully-masked-row convention), zero gradient everywhere.
+                # Only the optional sink contributes to the normalizer.
                 out_i = q.new_zeros((1, n_q, nheads_q, head_dim_v)) + zero_hook
-                lse_i = torch.full(
-                    (1, nheads_q, n_q), neg_inf, dtype=torch.float32, device=q.device
-                )
+                if return_lse:
+                    lse_i = (
+                        learnable_sink.float().view(1, nheads_q, 1).expand(1, -1, n_q)
+                        if learnable_sink is not None
+                        else q.new_full((1, nheads_q, n_q), neg_inf, dtype=torch.float32)
+                    ) + zero_hook
             else:
                 k_i = _slice_seq(k, i, k_starts[i], n_k)
                 v_i = _slice_seq(v, i, k_starts[i], n_k)
@@ -512,15 +517,13 @@ def _varlen_looped(
             pieces_i.append(q.new_zeros((1, pad, nheads_q, head_dim_v)) + zero_hook)
             if return_lse:
                 lse_i_pieces.append(
-                    torch.full((1, nheads_q, pad), neg_inf, dtype=torch.float32, device=q.device)
+                    q.new_full((1, nheads_q, pad), neg_inf, dtype=torch.float32) + zero_hook
                 )
         if not pieces_i and q.dim() == 4:
             # Batched mode must keep one (possibly empty) piece per batch entry.
-            pieces_i.append(q.new_zeros((1, 0, nheads_q, head_dim_v)))
+            pieces_i.append(q.new_zeros((1, 0, nheads_q, head_dim_v)) + zero_hook)
             if return_lse:
-                lse_i_pieces.append(
-                    torch.empty((1, nheads_q, 0), dtype=torch.float32, device=q.device)
-                )
+                lse_i_pieces.append(q.new_empty((1, nheads_q, 0), dtype=torch.float32) + zero_hook)
         if pieces_i:
             out_pieces.append(torch.cat(pieces_i, dim=1) if len(pieces_i) > 1 else pieces_i[0])
         if return_lse and lse_i_pieces:
@@ -533,7 +536,7 @@ def _varlen_looped(
         if out_pieces:
             out = torch.cat([p.squeeze(0) for p in out_pieces], dim=0)
         else:
-            out = q.new_zeros((0, nheads_q, head_dim_v))
+            out = q.new_zeros((0, nheads_q, head_dim_v)) + zero_hook
         if out.shape[0] != total_q:
             raise ValueError(f"cu_seqlens_q covers {out.shape[0]} tokens but q has {total_q}")
         lse = None
@@ -541,7 +544,7 @@ def _varlen_looped(
             lse = (
                 torch.cat([p.squeeze(0) for p in lse_pieces], dim=-1)
                 if lse_pieces
-                else torch.empty((nheads_q, 0), dtype=torch.float32, device=q.device)
+                else torch.empty((nheads_q, 0), dtype=torch.float32, device=q.device) + zero_hook
             )
         return out, lse
 

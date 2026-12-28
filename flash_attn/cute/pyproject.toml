@@ -22,21 +22,18 @@ classifiers = [
 ]
 
 dependencies = [
-    # The CuTe DSL stack is Linux-only: nvidia-cutlass-dsl depends on
-    # nvidia-cutlass-dsl-libs-base, which ships manylinux-only wheels. On other
-    # platforms (e.g. macOS/Apple Silicon) the package installs without the kernel
-    # stack; flash_attn/cute/interface.py degrades to a clear NotImplementedError.
-    "nvidia-cutlass-dsl==4.6.0.dev0; sys_platform == 'linux'",
+    # CUDA kernels and their runtime dependencies are unused on MPS.
+    "nvidia-cutlass-dsl>=4.6.2; sys_platform == 'linux'",
     "torch",
     "einops",
     "typing_extensions",
-    "apache-tvm-ffi>=0.1.12,<0.2",
-    "torch-c-dlpack-ext",
+    "apache-tvm-ffi>=0.1.11,<0.2; sys_platform == 'linux'",
+    "torch-c-dlpack-ext; sys_platform == 'linux'",
     "quack-kernels>=0.5.3; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]
-cu13 = ["nvidia-cutlass-dsl[cu13]==4.6.0.dev0"]
+cu13 = ["nvidia-cutlass-dsl[cu13]>=4.6.2"]
 dev = [
     "pytest",
     "pytest-xdist",
@@ -71,6 +68,7 @@ torch = [
 line-length = 100
 
 [tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 ignore = [
     "E731",  # do not assign a lambda expression, use a def
     "E741",  # Do not use variables named 'I', 'O', or 'l'
