@@ -832,3 +832,44 @@ the previous Metal implementation as the aligned control.
 PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim 64 --kv-heads 2 \
     --compare-metal baseline-first --lengths 2049 4095 4096 4097 --iters 7
 ```
+
+### Sliding windows
+
+The FA2 backward skips blocks outside each window in both passes. The
+comparison used the existing chunked PyTorch backward as the baseline.
+On an M4 Max with PyTorch 2.16.0, the inputs were fp16, batch size 1,
+eight query heads and two KV heads. Each cell gives the range of medians
+in milliseconds from two runs in opposite orders. Each run used three
+warmups and seven synchronized iterations. The causal run used 256 earlier
+tokens and the current token. The two-sided run also included up to 63
+later tokens.
+
+| Head dimension | Tokens | Window | PyTorch backward | Metal backward | PyTorch forward + backward | Metal forward + backward |
+|---|---:|---|---:|---:|---:|---:|
+| 64 | 1024 | (256, 0) | 7.98–8.96 | 1.32–2.36 | 7.51–7.75 | 6.42–7.04 |
+| 64 | 1024 | (256, 63) | 7.23–8.59 | 1.37–2.92 | 8.41–8.97 | 6.41–6.62 |
+| 64 | 4096 | (256, 0) | 23.24–23.95 | 6.94–8.92 | 33.18–40.61 | 12.60–16.17 |
+| 64 | 4096 | (256, 63) | 28.93–30.71 | 7.96–7.97 | 33.09–39.36 | 22.63–31.97 |
+| 128 | 1024 | (256, 0) | 11.14–11.29 | 6.55–6.64 | 6.28–21.94 | 7.97–8.03 |
+| 128 | 1024 | (256, 63) | 10.48–14.86 | 6.89–7.57 | 15.24–15.94 | 8.00–9.87 |
+| 128 | 4096 | (256, 0) | 37.60–40.11 | 12.16–15.01 | 38.41–55.08 | 25.04–32.90 |
+| 128 | 4096 | (256, 63) | 24.62–38.68 | 14.14–16.16 | 53.91–79.59 | 29.42–43.15 |
+
+Metal reduced backward time in both orders at both head dimensions.
+Full-step timings were more variable. The forward pass still uses the
+existing PyTorch mask path. The [automatic dispatch rule](MPS_STATUS.md#fused-metal-backward)
+uses a window span of at most half the sequence as a heuristic. Wider
+windows keep the existing dense thresholds.
+
+The benchmark also covers 2,049 tokens to exercise a partial tile.
+The causal run sets the second radius to zero.
+
+```sh
+for order in baseline-first metal-first; do
+    for dim in 64 128; do
+        PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim "$dim" \
+            --kv-heads 2 --window-size 256 63 --lengths 1024 2049 4096 \
+            --compare-metal "$order" --iters 7
+    done
+done
+```

@@ -315,9 +315,9 @@ def bwd(
         dv.zero_()
         return dq, dk, dv, _softmax_d_dense(dout, out, seqlen_q)
     window = _window(window_size_left, window_size_right)
-    if softcap == 0.0 and alibi_slopes is None and window == (None, None):
+    if softcap == 0.0 and alibi_slopes is None:
         grads = metal_backward.dense_backward(
-            dout, q, k, v, causal=causal, softmax_scale=softmax_scale
+            dout, q, k, v, causal=causal, softmax_scale=softmax_scale, window_size=window
         )
         if grads is not None:
             for dst, grad in zip((dq, dk, dv), grads):
