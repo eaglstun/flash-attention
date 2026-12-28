@@ -1,0 +1,112 @@
+"""Exercise the tiled Metal backward through FA2 and check its dispatch guards."""
+
+import pytest
+import torch
+
+from checks import check_tensor_budget
+from flash_attn import flash_attn_func, flash_attn_qkvpacked_func
+from flash_attn.cute.testing import attention_ref
+from flash_attn.mps import metal_backward
+
+if not torch.backends.mps.is_available():
+    pytest.skip("MPS not available", allow_module_level=True)
+
+MODE = "FLASH_ATTENTION_MPS_METAL_BACKWARD"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("packed", [True, False])
+def test_public_backward(monkeypatch, dtype, causal, packed):
+    if not hasattr(torch.mps, "compile_shader"):
+        pytest.skip("torch.mps.compile_shader unavailable")
+    monkeypatch.setenv(MODE, "1")
+    calls = []
+    original = metal_backward.dense_backward
+
+    def record(*args, **kwargs):
+        grads = original(*args, **kwargs)
+        calls.append(grads is not None)
+        return grads
+
+    monkeypatch.setattr(metal_backward, "dense_backward", record)
+    torch.manual_seed(19)
+    qkv = torch.randn(2, 96, 3, 3, 64).to(dtype)
+    g = torch.randn_like(qkv[:, :, 0])
+
+    def oracle(upcast):
+        leaves = [x.detach().requires_grad_() for x in qkv.unbind(2)]
+        out, _ = attention_ref(*leaves, causal=causal, upcast=upcast, reorder_ops=not upcast)
+        return torch.autograd.grad(out, leaves, g)
+
+    if packed:
+        inputs = qkv.to("mps").requires_grad_()
+        out = flash_attn_qkvpacked_func(inputs, causal=causal)
+        actual = torch.autograd.grad(out, inputs, g.to("mps"))[0].unbind(2)
+    else:
+        inputs = [x.contiguous().to("mps").requires_grad_() for x in qkv.unbind(2)]
+        out = flash_attn_func(*inputs, causal=causal)
+        actual = torch.autograd.grad(out, inputs, g.to("mps"))
+    assert calls == [True]
+    for name, grad, ref, pt in zip(("dq", "dk", "dv"), actual, oracle(True), oracle(False)):
+        check_tensor_budget(name, grad, ref, pt, dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("scale,causal", [(0.0, True), (0.21, True), (0.21, False)])
+def test_long_default(monkeypatch, dtype, scale, causal):
+    """Test raw fp32 accumulators, custom scaling and contiguous offset views."""
+    if not hasattr(torch.mps, "compile_shader"):
+        pytest.skip("torch.mps.compile_shader unavailable")
+    monkeypatch.delenv(MODE, raising=False)
+    torch.manual_seed(47)
+    length = 2048 if causal else 4096
+    src = torch.randn(4, 1, length, 1, 64).to(dtype)
+    q, k, v, g = src.float().requires_grad_().unbind()
+    # Explicit softmax keeps scale=0 well-defined. CPU SDPA on PyTorch
+    # 2.16 returns NaNs in dV for that causal case.
+    scores = (q[:, :, 0] @ k[:, :, 0].transpose(-1, -2)) * scale
+    if causal:
+        scores = scores.masked_fill(
+            torch.ones(length, length, dtype=torch.bool).triu(1), -torch.inf
+        )
+    out = (scores.softmax(-1) @ v[:, :, 0]).unsqueeze(2)
+    ref = torch.autograd.grad(out, (q, k, v), g)
+    q, k, v, g = src.to("mps").unbind()
+    result = metal_backward.dense_backward(g, q, k, v, causal=causal, softmax_scale=scale)
+    assert result is not None
+    for actual, expected in zip(result, ref):
+        torch.testing.assert_close(actual.cpu(), expected, atol=2e-5, rtol=2e-5)
+
+
+def test_fallback(monkeypatch):
+    def should_not_compile(*args):
+        pytest.fail("ineligible shape reached the Metal compiler")
+
+    monkeypatch.setattr(metal_backward, "_kernel", should_not_compile)
+
+    def check(length, dim=64, dtype=torch.float16, kv_heads=2, kv_length=None):
+        q = torch.empty(1, length, 2, dim, dtype=dtype, device="mps")
+        k = torch.empty(1, kv_length or length, kv_heads, dim, dtype=dtype, device="mps")
+        assert metal_backward.dense_backward(q, q, k, k, causal=False, softmax_scale=None) is None
+
+    monkeypatch.setenv(MODE, "0")
+    check(4096)
+    monkeypatch.delenv(MODE, raising=False)
+    check(1024)
+    check(2048)
+    monkeypatch.setenv(MODE, "1")
+    check(127)
+    check(128, dim=128)
+    check(128, dtype=torch.float32)
+    check(128, kv_heads=1)
+    check(128, kv_length=256)
+
+
+def test_unavailable_compiler(monkeypatch):
+    monkeypatch.setenv(MODE, "1")
+    monkeypatch.setattr(metal_backward, "_kernel", lambda dtype: None)
+    q = torch.randn(1, 64, 1, 64, device="mps", dtype=torch.float16, requires_grad=True)
+    out = flash_attn_func(q, q, q, causal=True)
+    grad = torch.autograd.grad(out.sum(), q)[0]
+    assert torch.isfinite(grad).all() and grad.abs().max() > 0

@@ -705,3 +705,34 @@ Run the same script against each checkout, setting `PYTHONPATH` to its root.
 ```sh
 PYTHONPATH=. python benchmarks/mps/bench_backward.py --iters 15
 ```
+
+## Fused Metal backward
+
+On an M4 Max with PyTorch 2.16.0, I compared the public FA2 API using
+fp16, batch size 1, eight heads and head dimension 64. Each cell shows
+the range of two run medians in milliseconds, or the range of sampled
+extra memory in MiB. Each run used three warmups and 11 synchronized
+iterations. I reversed the order in the second run. The training column
+includes the forward and backward passes and excludes the optimizer.
+
+| Tokens | Attention | PyTorch backward | Metal backward | PyTorch training | Metal training | Extra backward MiB, PyTorch → Metal |
+|---|---|---:|---:|---:|---:|---:|
+| 2048 | causal | 16.0–23.6 | 8.4–11.1 | 18.6–22.7 | 14.0–15.2 | 113 → 22–30 |
+| 4096 | causal | 72.3–77.9 | 32.8–34.0 | 70.1–78.7 | 34.0–41.6 | 221–229 → 36 |
+| 4096 | noncausal | 88.1–92.3 | 62.8–71.0 | 77.7–87.0 | 64.7–69.9 | 1092 → 36–44 |
+
+Memory savings were more consistent than latency improvements. The live
+allocation sampler can miss short-lived tensors and excludes driver caches.
+Timing varied substantially with system load. In a separate five-iteration
+run, causal backward at 4,096 tokens took 27.2 ms with PyTorch and 32.0 ms
+with Metal. At 2,048 tokens noncausal backward took 5.9 ms with PyTorch and
+9.8 ms with Metal in that run. The default cutoffs prioritize memory on long
+sequences. The one-time shader build and layout check are outside the timings.
+
+Run both orders from the repository root. Add `--bf16` for bfloat16.
+The comparison forces the Metal path even below the automatic cutoffs.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_backward.py --compare-metal baseline-first --iters 11
+PYTHONPATH=. python benchmarks/mps/bench_backward.py --compare-metal metal-first --iters 11
+```

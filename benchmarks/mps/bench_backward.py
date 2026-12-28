@@ -5,6 +5,7 @@ Use the same script and environment in both checkouts when comparing commits.
 """
 
 import argparse
+import os
 
 import torch
 
@@ -49,9 +50,27 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--bf16", action="store_true")
+    parser.add_argument(
+        "--compare-metal",
+        choices=["baseline-first", "metal-first"],
+        help="Time both FA2 backward paths on dense MHA in the same process",
+    )
     args = parser.parse_args()
     dtype = torch.bfloat16 if args.bf16 else torch.float16
     print(f"PyTorch {torch.__version__}, {dtype}, h=8, d=64")
+    if args.compare_metal:
+        from flash_attn.mps import metal_backward
+
+        if metal_backward._kernel(dtype) is None:
+            parser.error("Metal backward is unavailable on this device or PyTorch build")
+        modes = ["0", "1"] if args.compare_metal == "baseline-first" else ["1", "0"]
+        for length in (1024, 2048, 4096):
+            for causal in (True, False):
+                for mode in modes:
+                    os.environ["FLASH_ATTENTION_MPS_METAL_BACKWARD"] = mode
+                    print("Metal" if mode == "1" else "Baseline", flush=True)
+                    benchmark(1, length, dtype, args.iters, causal=causal)
+        raise SystemExit(0)
     for batch, length in [(2, 1024), (2, 2048), (1, 4096)]:
         benchmark(batch, length, dtype, args.iters, causal=True)
     benchmark(1, 4096, dtype, args.iters, causal=True, window_size=(256, 0))
