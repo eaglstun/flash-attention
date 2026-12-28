@@ -100,11 +100,17 @@ appears anywhere, forward or backward. Pinned by
 
 The FA2 [Metal backward](../../flash_attn/mps/metal_backward.py) supports dense
 fp16 and bf16 multi-head, grouped-query (GQA) and multi-query (MQA) attention.
-Q and the output gradient must match. K and V must match Q except for the
-number of heads, which must divide the query head count. Any positive sequence
-length is supported when Q and KV have the same length. The thresholds below
-apply to the original token count. Unequal Q and KV lengths, ALiBi, softcap,
-packed variable-length sequences and FA4 use their existing implementations.
+Q and the output gradient must match. K and V must match each other and
+share Q's batch size, head dimension, dtype and device. The number of KV
+heads must divide the query head count. Q and KV can have any positive
+lengths. ALiBi, softcap, packed variable-length sequences and FA4 use
+their existing implementations.
+
+For **cross-attention**, the last query aligns with the last key. Query
+`i` aligns with key `c = i + kv_length - q_length` before any padding.
+With a causal mask, query `i` sees only keys up to and including `c`.
+When `c < 0`, the query has zero output and zero dQ and contributes
+nothing to dK or dV.
 
 For example, with eight query heads and two KV heads, query heads 0–3 share the
 first KV head and query heads 4–7 share the second. The dQ pass reads each group's
@@ -112,21 +118,28 @@ K and V directly. The dK/dV pass sums each group's contributions in fp32
 before writing one pair of gradients per KV head. This avoids expanding the
 KV tensors or storing per-query-head copies of their gradients.
 
-For **sliding windows**, Metal runs by default from 1,024 tokens when the
-window spans at most half the sequence, at either head dimension. Count the
-current token in the span (`left + 1 + right`). FA2 treats negative radii as
-unbounded and `causal=True` sets the right radius to zero. For example,
+For **sliding windows**, Metal runs by default when both sequences have
+at least 1,024 tokens and the window spans at most half the shorter length,
+at either head dimension. Count the aligned key in the span
+(`left + 1 + right`). FA2 treats negative radii as unbounded and
+`causal=True` sets the right radius to zero. For example,
 `window_size=(256, 0)` admits up to 257 keys per query. A window of `(0, 0)`
-attends only to the current token, with exactly zero dQ and dK.
+admits at most one key, with exactly zero dQ and dK.
 
-For query index i, the first Metal pass visits blocks intersecting the
-inclusive range from i − left to i + right. The second pass reverses the
-radii to find the queries that contribute to each key. Both passes mask
-individual out-of-window positions within the boundary blocks. See the
+The first Metal pass visits blocks intersecting the inclusive range
+from `c - left` to `c + right`. The second pass reverses the offsets to find
+the queries that contribute to each key. Both passes mask individual
+out-of-window positions within the boundary blocks. See the
 [sliding-window measurements](BENCHMARKS.md#sliding-windows).
 
-Wider windows and unrestricted attention follow the defaults below. A
-zero right radius uses the causal column.
+For wider windows and unrestricted attention, the defaults depend on
+the original lengths. With **unequal lengths**, Metal runs by default at
+padded head dimension 64 when both sequences have at least 2,048 tokens,
+with or without a causal mask. Dimension 128 stays opt-in based on the
+[cross-attention measurements](BENCHMARKS.md#cross-attention).
+
+With **equal lengths**, the table below applies. A zero right radius
+uses the causal column.
 
 | Padded head dimension | Causal default | Noncausal default |
 |---|---|---|
@@ -150,12 +163,12 @@ The first dispatch computes dQ and three fp32 statistics per query. The
 second computes dK and dV. Each gradient element has one writer. Temporary
 storage grows linearly with sequence length.
 
-For partial tiles, the backend rounds the internal row count up to a multiple
-of 32. Both passes mask the extra positions before exponentiation and return
+For partial tiles, the backend rounds the Q and KV row counts up to
+multiples of 32 independently. Both passes mask the extra positions before exponentiation and return
 gradients only for the original rows. Aligned sequences skip padding and the
-compiler removes the extra mask. With head dimension 128 and an internal row
-count divisible by 64, the kernel uses 8 × 64 tiles. Other shapes use 8 × 32
-tiles. See [partial-tile benchmarks](BENCHMARKS.md#partial-tiles).
+compiler removes the extra mask. With head dimension 128 and both internal
+row counts divisible by 64, the kernel uses 8 × 64 tiles. Other shapes use
+8 × 32 tiles. See [partial-tile benchmarks](BENCHMARKS.md#partial-tiles).
 
 ## Performance caveats, stated plainly
 

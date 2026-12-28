@@ -83,12 +83,14 @@ For long, dense FP16 or BF16 sequences with head dimension 64 or 128, FA2 can
 use a [fused Metal backward](docs/apple_silicon/MPS_STATUS.md#fused-metal-backward)
 to reduce training memory. This includes grouped-query attention (GQA) and
 multi-query attention (MQA), where several query heads share keys and values.
-Query and KV sequences can have any matching length, including odd lengths
-like 4,097. The backend handles the final partial tile for you.
+For cross-attention, Q and KV can have different lengths, including odd
+lengths like 4,097. With `causal=True`, the last query lines up with the
+last key. If there are five queries and three keys, the first two queries
+see no keys and have zero output and zero query gradient.
 
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
-window_size=(256, 0))`. Each token can see itself and up to 256 earlier
-tokens. The Metal backward skips blocks outside that window.
+window_size=(256, 0))`. Each query can see the aligned key and up to 256
+earlier keys. The Metal backward skips blocks outside that window.
 
 Limitations include dropout, paged KV, rotary embedding inside the KV cache,
 CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,

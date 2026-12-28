@@ -139,6 +139,64 @@ def test_window_backward(require_metal, dtype, dim, length, kv_heads, causal, wi
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dim,sq,sk,hkv",
+    [(64, 96, 32, 4), (128, 128, 192, 2), (64, 37, 113, 1), (128, 135, 33, 2), (128, 63, 55, 4)],
+)
+@pytest.mark.parametrize(
+    "causal,window",
+    [
+        (False, (-1, -1)),
+        (True, (-1, -1)),
+        (False, (9, 4)),
+        (True, (17, 8)),
+        (False, (0, 0)),
+        (False, (-1, 3)),
+        (False, (3, -1)),
+    ],
+)
+def test_cross_backward(require_metal, dtype, dim, sq, sk, hkv, causal, window):
+    """Both mask directions, with independent partial tiles and grouped KV heads."""
+    torch.manual_seed(91)
+    q = torch.randn(2, sq, 4, dim).to(dtype)
+    kv = torch.randn(2, sk, 2, hkv, dim).to(dtype)
+    g = torch.randn_like(q)
+    qm = q.to("mps").requires_grad_()
+    kvm = kv.to("mps").requires_grad_()
+    out = flash_attn_kvpacked_func(qm, kvm, causal=causal, window_size=window)
+    dq, dkv = torch.autograd.grad(out, (qm, kvm), g.to("mps"))
+    bounds = tuple(None if w < 0 else w for w in window)
+    _check_public_grads((q, *kv.unbind(2)), g, (dq, *dkv.unbind(2)), causal, bounds)
+    right = 0 if causal else window[1]
+    if right >= 0 and sq > sk + right:
+        assert not out[:, : sq - sk - right].any()
+        assert not dq[:, : sq - sk - right].any()
+    if window[0] >= 0 and sk > sq + window[0]:
+        assert not dkv[:, : sk - sq - window[0]].any()
+    if window == (0, 0):
+        assert not dq.any() and not dkv[:, :, 0].any()
+
+
+@pytest.mark.parametrize("sq,sk", [(1, 65), (65, 1)])
+@pytest.mark.parametrize("causal", [True, False])
+def test_cross_singleton(require_metal, sq, sk, causal):
+    """The last query always sees the last key, even across multiple tiles."""
+    torch.manual_seed(105)
+    q = torch.randn(1, sq, 2, 64, dtype=torch.float16)
+    k, v = [torch.randn(1, sk, 2, 64, dtype=torch.float16) for _ in range(2)]
+    g = torch.randn_like(q)
+    inputs = [x.to("mps").requires_grad_() for x in (q, k, v)]
+    out = flash_attn_func(*inputs, causal=causal)
+    dq, dk, dv = torch.autograd.grad(out, inputs, g.to("mps"))
+    if sk == 1:
+        assert not dq.any() and not dk.any()
+        expected = g[:, -1:] if causal else g.float().sum(dim=1, keepdim=True).half()
+        torch.testing.assert_close(dv.cpu(), expected)
+    else:
+        _check_public_grads((q, k, v), g, (dq, dk, dv), causal)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("scale,causal", [(0.0, True), (0.21, True), (0.21, False)])
 @pytest.mark.parametrize("dim", [64, 128])
 def test_long_backward(monkeypatch, dtype, scale, causal, dim):
@@ -230,24 +288,32 @@ def test_partial_tile_default(monkeypatch, dim, length, causal):
 
 
 @pytest.mark.parametrize(
-    "dim,length,causal,window,index",
+    "dim,length,kv_length,causal,window,index",
     [
-        (64, 1024, True, (1, 11), 33),
-        (128, 1025, False, (13, 32), 63),
-        (64, 1025, False, (65, 7), 1024),
+        (64, 1024, 1024, True, (1, 11), 33),
+        (128, 1025, 1025, False, (13, 32), 63),
+        (64, 1025, 1025, False, (65, 7), 1024),
+        (128, 1024, 2049, False, (13, 32), 63),
+        (64, 2049, 1024, True, (65, 7), 1061),
+        (64, 4096, 2049, True, (-1, -1), 2091),
+        (64, 2048, 4097, False, (-1, -1), 0),
     ],
 )
-def test_window_default(monkeypatch, dim, length, causal, window, index):
+def test_mask_default(monkeypatch, dim, length, kv_length, causal, window, index):
     """Check inclusive ends and zero gradients outside one query's visible slice."""
     if not hasattr(torch.mps, "compile_shader"):
         pytest.skip("torch.mps.compile_shader unavailable")
     monkeypatch.delenv(MODE, raising=False)
     torch.manual_seed(114)
-    q, k, v = [torch.randn(1, length, 1, dim).half() for _ in range(3)]
+    q, k, v = [torch.randn(1, n, 1, dim).half() for n in (length, kv_length, kv_length)]
     g = torch.zeros_like(q)
     g[:, index] = torch.randn_like(g[:, index])
     left, right = window
-    lo, hi = max(0, index - left), min(length, index + 1 + (0 if causal else right))
+    center = index + kv_length - length
+    lo = 0 if left < 0 else max(0, center - left)
+    if causal:
+        right = 0
+    hi = kv_length if right < 0 else min(kv_length, center + 1 + right)
     leaves = [x.float().requires_grad_() for x in (q, k, v)]
     qr, kr, vr = leaves
     scores = (qr[:, index : index + 1, 0] @ kr[:, lo:hi, 0].transpose(1, 2)) * 0.17
@@ -283,7 +349,9 @@ def test_fallback(monkeypatch):
         window=(None, None),
     ):
         q = torch.empty(1, length, q_heads, dim, dtype=dtype, device="mps")
-        k = torch.empty(1, kv_length or length, kv_heads, dim, dtype=dtype, device="mps")
+        k = torch.empty(
+            1, length if kv_length is None else kv_length, kv_heads, dim, dtype=dtype, device="mps"
+        )
         assert (
             metal_backward.dense_backward(
                 q, q, k, k, causal=False, softmax_scale=None, window_size=window
@@ -302,21 +370,33 @@ def test_fallback(monkeypatch):
     check(4096, dim=128)
     check(4095)
     check(4097, dim=128)
+    check(4096, kv_length=2047)
+    check(2047, kv_length=4096)
+    check(4096, dim=128, kv_length=2048, window=(-1, 0))
+    check(1023, kv_length=2048, window=(8, 7))
+    check(2048, kv_length=1024, window=(256, 256))
     monkeypatch.setenv(MODE, "1")
     check(0)
     check(128, dim=96)
-    check(144, dim=128, kv_length=143)
+    check(144, dim=128, kv_length=0)
     check(128, dtype=torch.float32)
     check(128, kv_heads=3)
     check(128, q_heads=6, kv_heads=4)
     check(128, kv_heads=0)
-    check(128, kv_length=256)
-    check(128, kv_length=256, window=(8, 7))
+    q = torch.empty(1, 64, 2, 64, device="mps", dtype=torch.float16)
+    k = q[:, :32]
+    for dout, key, value in ((q, k, q), (k, k, k), (q, k[:, :, :, :32], k[:, :, :, :32])):
+        assert (
+            metal_backward.dense_backward(dout, q, key, value, causal=True, softmax_scale=None)
+            is None
+        )
 
 
 def test_unavailable_compiler(monkeypatch):
     monkeypatch.setenv(MODE, "1")
-    monkeypatch.setattr(metal_backward, "_kernel", lambda dtype, dim, length, windowed: None)
+    monkeypatch.setattr(
+        metal_backward, "_kernel", lambda dtype, dim, length, kv_length, windowed: None
+    )
     q = torch.randn(1, 64, 1, 64, device="mps", dtype=torch.float16, requires_grad=True)
     out = flash_attn_func(q, q, q, causal=True)
     grad = torch.autograd.grad(out.sum(), q)[0]
