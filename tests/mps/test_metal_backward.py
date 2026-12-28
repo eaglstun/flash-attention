@@ -48,7 +48,10 @@ def require_metal(monkeypatch):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("packed", [True, False])
-@pytest.mark.parametrize("dim,length", [(64, 96), (128, 96), (128, 128), (125, 128)])
+@pytest.mark.parametrize(
+    "dim,length",
+    [(64, 96), (128, 96), (128, 128), (125, 128), (64, 7), (64, 33), (128, 63), (125, 65)],
+)
 def test_public_backward(require_metal, dtype, causal, packed, dim, length):
     """Cover both tile widths and FA2 padding an odd head size to 128."""
     torch.manual_seed(19)
@@ -76,6 +79,10 @@ def test_public_backward(require_metal, dtype, causal, packed, dim, length):
         (128, 128, 8, 2),
         (128, 96, 4, 1),
         (64, 128, 8, 1),
+        (64, 31, 6, 2),
+        (64, 97, 8, 1),
+        (128, 127, 8, 2),
+        (128, 144, 4, 1),
     ],
 )
 def test_grouped_backward(require_metal, dtype, causal, packed, dim, length, q_heads, kv_heads):
@@ -152,6 +159,43 @@ def test_grouped_default(monkeypatch, dim, dtype):
         torch.testing.assert_close(grad.cpu(), expected, atol=3e-5, rtol=3e-5)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_single_token(require_metal, dtype):
+    torch.manual_seed(21)
+    q, k, v, g = [torch.randn(2, 1, 3, 64, dtype=dtype, device="mps") for _ in range(4)]
+    dq, dk, dv = metal_backward.dense_backward(g, q, k, v, causal=True, softmax_scale=None)
+    assert not dq.any() and not dk.any()
+    assert torch.equal(dv, g.float())
+
+
+@pytest.mark.parametrize("dim,length,causal", [(64, 4097, False), (128, 2049, True)])
+def test_partial_tile_default(monkeypatch, dim, length, causal):
+    """Only the last query contributes. Extra zero keys would dominate the negative logits."""
+    if not hasattr(torch.mps, "compile_shader"):
+        pytest.skip("torch.mps.compile_shader unavailable")
+    monkeypatch.delenv(MODE, raising=False)
+    torch.manual_seed(42)
+    q = -torch.ones(1, length, 1, dim, dtype=torch.float16)
+    k = torch.rand_like(q) + 0.5
+    v = torch.randn_like(q)
+    g = torch.zeros_like(q)
+    g[:, -1] = torch.randn_like(g[:, -1])
+    # For equal lengths the last query sees every key under either mask.
+    leaves = [x.float().requires_grad_() for x in (q[:, -1:], k, v)]
+    last, keys, values = leaves
+    weights = (last[:, :, 0] @ keys[:, :, 0].transpose(1, 2)).softmax(-1)
+    out = weights @ values[:, :, 0]
+    ref = torch.autograd.grad(out, leaves, g[:, -1:, 0].float())
+    result = metal_backward.dense_backward(
+        *(t.to("mps") for t in (g, q, k, v)), causal=causal, softmax_scale=1.0
+    )
+    assert result is not None
+    dq, dk, dv = result
+    assert not dq[:, :-1].any()
+    for grad, expected in zip((dq[:, -1:], dk, dv), ref):
+        torch.testing.assert_close(grad.cpu(), expected, atol=2e-5, rtol=2e-5)
+
+
 def test_fallback(monkeypatch):
     def should_not_compile(*args):
         pytest.fail("ineligible shape reached the Metal compiler")
@@ -169,10 +213,12 @@ def test_fallback(monkeypatch):
     check(1024)
     check(2048)
     check(4096, dim=128)
+    check(4095)
+    check(4097, dim=128)
     monkeypatch.setenv(MODE, "1")
-    check(127)
+    check(0)
     check(128, dim=96)
-    check(144, dim=128)
+    check(144, dim=128, kv_length=143)
     check(128, dtype=torch.float32)
     check(128, kv_heads=3)
     check(128, q_heads=6, kv_heads=4)

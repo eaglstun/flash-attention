@@ -101,9 +101,11 @@ appears anywhere, forward or backward. Pinned by
 The FA2 [Metal backward](../../flash_attn/mps/metal_backward.py) supports dense
 fp16 and bf16 multi-head, grouped-query (GQA) and multi-query (MQA) attention.
 Q and the output gradient must match. K and V must match Q except for the
-number of heads, which must divide the query head count. The sequence length
-must be a multiple of 32. Local windows, ALiBi, softcap, variable lengths and
-FA4 use their existing implementations.
+number of heads, which must divide the query head count. Any positive sequence
+length is supported when Q and KV have the same length. The thresholds below
+apply to the original token count. Unequal Q and KV lengths, local windows,
+ALiBi, softcap, packed variable-length sequences and FA4 use their existing
+implementations.
 
 For example, with eight query heads and two KV heads, query heads 0–3 share the
 first KV head and query heads 4–7 share the second. The dQ pass reads each group's
@@ -123,15 +125,21 @@ in both [MHA](BENCHMARKS.md#head-dimension-128) and
 [GQA](BENCHMARKS.md#grouped-query-attention) benchmarks.
 
 PyTorch compiles and caches the embedded Metal source for each combination
-of dtype, head dimension and tile size. The backend checks the device's
+of dtype, head dimension, tile size and whether the final tile is partial.
+The backend checks the device's
 SIMD matrix layout on first use. If the compiler or layout is unavailable,
 FA2 uses its PyTorch fallback.
 
 The first dispatch computes dQ and three fp32 statistics per query. The
-second computes dK and dV. For 128-wide heads with sequence lengths divisible
-by 64, both passes use 8 × 64 tiles. Other eligible shapes use 8 × 32 tiles.
-Each gradient element has one writer. Temporary storage grows linearly with
-sequence length.
+second computes dK and dV. Each gradient element has one writer. Temporary
+storage grows linearly with sequence length.
+
+For partial tiles, the backend rounds the internal row count up to a multiple
+of 32. Both passes mask the extra positions before exponentiation and return
+gradients only for the original rows. Aligned sequences skip padding and the
+compiler removes the extra mask. With head dimension 128 and an internal row
+count divisible by 64, the kernel uses 8 × 64 tiles. Other shapes use 8 × 32
+tiles. See [partial-tile benchmarks](BENCHMARKS.md#partial-tiles).
 
 ## Performance caveats, stated plainly
 

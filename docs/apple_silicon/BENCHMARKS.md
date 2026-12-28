@@ -798,3 +798,37 @@ for dim in 64 128; do
     done
 done
 ```
+
+### Partial tiles
+
+The previous implementation (`ede6c20`) used PyTorch for 2,049 and 4,097
+tokens and the aligned Metal kernel for 4,096. The new implementation
+uses Metal at all three lengths. I compared the two implementations in the
+same process on an M4 Max using PyTorch 2.16.0, causal fp16 attention,
+batch size 1, eight query heads and two KV heads. Each cell shows the two
+run medians in milliseconds, sorted from low to high. Each run used three
+warmups and seven synchronized iterations. The second run reversed the order.
+
+| Head dimension | Tokens | Previous backward | New backward | Previous forward + backward | New forward + backward |
+|---|---:|---:|---:|---:|---:|
+| 64 | 2049 | 23.23–24.06 | 7.84–7.97 | 24.39–24.85 | 8.05–10.50 |
+| 64 | 4096 | 16.02–16.99 | 15.36–16.10 | 21.75–24.03 | 23.97–23.98 |
+| 64 | 4097 | 77.02–102.50 | 15.96–18.35 | 70.14–76.11 | 23.94–23.99 |
+| 128 | 2049 | 24.29–31.95 | 15.98–16.04 | 34.85–40.02 | 17.01–23.06 |
+| 128 | 4096 | 52.01–55.97 | 56.11–56.64 | 64.01–64.98 | 64.49–68.65 |
+| 128 | 4097 | 88.07–122.91 | 51.89–54.86 | 88.46–119.73 | 55.89–62.93 |
+
+At both head dimensions the partial tiles improved backward time in both
+runs. The aligned control was slightly slower at head dimension 128. System
+load varied, so these measurements do not establish a general change in
+aligned performance.
+
+Use `--lengths` to compare the PyTorch fallback and the current Metal path
+around a boundary. The command forces Metal even below the default cutoffs.
+For aligned lengths its baseline is PyTorch, whereas the table above uses
+the previous Metal implementation as the aligned control.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim 64 --kv-heads 2 \
+    --compare-metal baseline-first --lengths 2049 4095 4096 4097 --iters 7
+```
