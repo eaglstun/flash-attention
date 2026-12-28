@@ -86,6 +86,10 @@ multi-query attention (MQA), where several query heads share keys and values.
 Query and KV sequences can have any matching length, including odd lengths
 like 4,097. The backend handles the final partial tile for you.
 
+For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
+window_size=(256, 0))`. Each token can see itself and up to 256 earlier
+tokens. The Metal backward skips blocks outside that window.
+
 Limitations include dropout, paged KV, rotary embedding inside the KV cache,
 CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,
 MLA and `torch.compile` capture. With zero dropout, FA2's

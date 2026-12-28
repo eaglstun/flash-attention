@@ -103,9 +103,8 @@ fp16 and bf16 multi-head, grouped-query (GQA) and multi-query (MQA) attention.
 Q and the output gradient must match. K and V must match Q except for the
 number of heads, which must divide the query head count. Any positive sequence
 length is supported when Q and KV have the same length. The thresholds below
-apply to the original token count. Unequal Q and KV lengths, local windows,
-ALiBi, softcap, packed variable-length sequences and FA4 use their existing
-implementations.
+apply to the original token count. Unequal Q and KV lengths, ALiBi, softcap,
+packed variable-length sequences and FA4 use their existing implementations.
 
 For example, with eight query heads and two KV heads, query heads 0–3 share the
 first KV head and query heads 4–7 share the second. The dQ pass reads each group's
@@ -113,21 +112,38 @@ K and V directly. The dK/dV pass sums each group's contributions in fp32
 before writing one pair of gradients per KV head. This avoids expanding the
 KV tensors or storing per-query-head copies of their gradients.
 
+For **sliding windows**, Metal runs by default from 1,024 tokens when the
+window spans at most half the sequence, at either head dimension. Count the
+current token in the span (`left + 1 + right`). FA2 treats negative radii as
+unbounded and `causal=True` sets the right radius to zero. For example,
+`window_size=(256, 0)` admits up to 257 keys per query. A window of `(0, 0)`
+attends only to the current token, with exactly zero dQ and dK.
+
+For query index i, the first Metal pass visits blocks intersecting the
+inclusive range from i − left to i + right. The second pass reverses the
+radii to find the queries that contribute to each key. Both passes mask
+individual out-of-window positions within the boundary blocks. See the
+[sliding-window measurements](BENCHMARKS.md#sliding-windows).
+
+Wider windows and unrestricted attention follow the defaults below. A
+zero right radius uses the causal column.
+
 | Padded head dimension | Causal default | Noncausal default |
 |---|---|---|
 | 64 | From 2,048 tokens | From 4,096 tokens |
 | 128 | From 2,048 tokens | Opt in with `FLASH_ATTENTION_MPS_METAL_BACKWARD=1` |
 
 Set `FLASH_ATTENTION_MPS_METAL_BACKWARD=0` to disable this path or `=1` to
-try it on any eligible shape, including shorter sequences. At head dimension 128, noncausal
-Metal backward used less temporary memory but took longer at 4,096 tokens
+try it on any eligible shape, including shorter sequences. With no window
+and head dimension 128, noncausal Metal backward used less temporary memory
+but took longer at 4,096 tokens
 in both [MHA](BENCHMARKS.md#head-dimension-128) and
 [GQA](BENCHMARKS.md#grouped-query-attention) benchmarks.
 
 PyTorch compiles and caches the embedded Metal source for each combination
-of dtype, head dimension, tile size and whether the final tile is partial.
-The backend checks the device's
-SIMD matrix layout on first use. If the compiler or layout is unavailable,
+of dtype, head dimension, tile size, partial tiles and window masking.
+Changing the radii reuses the same window kernel. The backend checks the
+device's SIMD matrix layout on first use. If the compiler or layout is unavailable,
 FA2 uses its PyTorch fallback.
 
 The first dispatch computes dQ and three fp32 statistics per query. The

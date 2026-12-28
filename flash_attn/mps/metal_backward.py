@@ -61,7 +61,7 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                      device const INPUT_TYPE* c, device const INPUT_TYPE* e,
                      device float* dx, device float* dy, device float4* stats,
                      uint n, uint valid, bool causal, float scale, uint heads_per_kv,
-                     uint2 group, uint lane) {
+                     uint2 group, uint lane, uint2 window) {
     const uint base = group.x * 8;
     const uint diagonal = base / B * B;
     const ulong head = ulong(group.y) * n;
@@ -76,7 +76,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     constexpr uint tiles = HEAD_DIM / 8;
     constexpr uint blocks = BLOCK_ROWS / 8;
     Tile acc[tiles], aux[tiles];
-    float m = -INFINITY;
+    // A boundary block can be entirely masked for some rows. Start at a
+    // finite floor so their online update never subtracts two infinities.
+    float m = HAS_WINDOW ? -FLT_MAX : -INFINITY;
     float2 sums = 0;
     #pragma unroll
     for (uint t = 0; t < tiles; ++t) {
@@ -84,13 +86,22 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
         aux[t] = Tile(0.0f);
     }
     const uint r = base + row(lane);
-    const uint end = causal && !KV ? diagonal + B : n;
+    // For key k, visible queries are [k - right, k + left]. Traverse
+    // the union for the eight rows in this SIMD group, in whole blocks.
+    const uint before = KV ? window.y : window.x;
+    const uint after = KV ? window.x : window.y;
+    uint begin = causal && KV ? diagonal : 0;
+    uint end = causal && !KV ? diagonal + B : n;
+    if (HAS_WINDOW) {
+        begin = (base - min(base, before)) / B * B;
+        end = min(n, base + 8 + after);
+    }
     const uint streams = KV ? heads_per_kv : 1;
     for (uint h = 0; h < streams; ++h) {
         const ulong start = KV ? q_row + ulong(h) * n : kv_row;
         device const INPUT_TYPE* lhs = c + start * D;
         device const INPUT_TYPE* rhs = e + start * D;
-        for (uint j = causal && KV ? diagonal : 0; j < end; j += B) {
+        for (uint j = begin; j < end; j += B) {
             Tile p[blocks], ds[blocks];
             #pragma unroll
             for (uint l = 0; l < blocks; ++l) {
@@ -123,7 +134,10 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                 if (HAS_TAIL && j + B > valid) {
                     s = select(s, float2(-INFINITY), uint2(k, k + 1) >= valid);
                 }
-                if (causal && j == diagonal) {
+                if (HAS_WINDOW) {
+                    uint2 cols = uint2(k, k + 1);
+                    s = select(s, float2(-INFINITY), (cols + before < r) | (cols > r + after));
+                } else if (causal && j == diagonal) {
                     uint2 cols = uint2(k, k + 1);
                     s = select(s, float2(-INFINITY), KV ? cols < r : cols > r);
                 }
@@ -182,7 +196,8 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     float inv = 1, delta = 0;
     if (!KV) {
         float2 total = row_sum(sums);
-        inv = 1.0f / total.x;
+        // A padded query can have no visible keys in a narrow window.
+        inv = HAS_WINDOW && HAS_TAIL && r >= valid ? 0.0f : 1.0f / total.x;
         delta = total.y * inv;
         if (col(lane) == 0)
             stats[r] = float4(m, inv, delta, 0);
@@ -192,9 +207,10 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
         ulong offset = (head + base) * D + t * 8;
         if (KV) simdgroup_store(aux[t], dy + offset, D);
         else pair_of(acc[t]) -= delta * pair_of(aux[t]);
-        // With one key the softmax is constant. Avoid cancellation noise
-        // in dQ and dK when the short-sequence override is enabled.
-        if (HAS_TAIL && valid == 1) pair_of(acc[t]) = float2(0);
+        // One key or a self-only window gives constant softmax weights.
+        // Preserve exact zeros in dQ and dK.
+        if ((HAS_TAIL && valid == 1) || (HAS_WINDOW && before + after == 0))
+            pair_of(acc[t]) = float2(0);
         else pair_of(acc[t]) *= scale * inv;
         simdgroup_store(acc[t], dx + offset, D);
     }
@@ -215,12 +231,13 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
     uint2 group = uint2(tid.x / 32, tid.y);
     const uint stride = args[0], valid = args[1], heads_per_kv = args[4];
     const bool causal = args[2];
+    const uint2 window = uint2(args[5], args[6]);
     if (args[3])
         backward<true>(k, v, q, dout, dk, dv, stats, stride, valid,
-                       causal, scale, heads_per_kv, group, lane);
+                       causal, scale, heads_per_kv, group, lane, window);
     else
         backward<false>(q, dout, k, v, dq, dv, stats, stride, valid,
-                        causal, scale, heads_per_kv, group, lane);
+                        causal, scale, heads_per_kv, group, lane, window);
 }
 """
 
@@ -230,14 +247,31 @@ def _padded_length(length):
     return (length + 31) // 32 * 32
 
 
-def _kernel(dtype, dim, length):
+def _window_bounds(length, causal, window_size):
+    """Clamp FA2 radii before converting to unsigned Metal indices."""
+    maximum = length - 1
+
+    def radius(value):
+        if value is None:
+            return maximum
+        value = int(value)
+        return maximum if value < 0 else min(value, maximum)
+
+    left = radius(window_size[0])
+    right = 0 if causal else radius(window_size[1])
+    # A full left side and zero right side reduce to the existing causal kernel.
+    windowed = left < maximum or 0 < right < maximum
+    return left, right, windowed
+
+
+def _kernel(dtype, dim, length, windowed=False):
     padded = _padded_length(length)
     block_rows = 64 if dim == 128 and padded % 64 == 0 else 32
-    return _compile_kernel(dtype, dim, block_rows, padded != length)
+    return _compile_kernel(dtype, dim, block_rows, padded != length, windowed)
 
 
-@functools.lru_cache(maxsize=12)
-def _compile_kernel(dtype, dim, block_rows, has_tail):
+@functools.lru_cache(maxsize=24)
+def _compile_kernel(dtype, dim, block_rows, has_tail, windowed):
     if not hasattr(torch.mps, "compile_shader"):
         return None
     try:
@@ -248,6 +282,7 @@ def _compile_kernel(dtype, dim, block_rows, has_tail):
             .replace("HEAD_DIM", str(dim))
             .replace("BLOCK_ROWS", str(block_rows))
             .replace("HAS_TAIL", "true" if has_tail else "false")
+            .replace("HAS_WINDOW", "true" if windowed else "false")
         )
         lib = torch.mps.compile_shader(source)
         # Resolve both pipelines now. Some devices accept the source but
@@ -264,14 +299,18 @@ def _compile_kernel(dtype, dim, block_rows, has_tail):
 
 
 @torch.no_grad()
-def dense_backward(dout, q, k, v, *, causal, softmax_scale):
+def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, None)):
     """Return fp32 gradients in BSHD order, or None to use the torch path."""
     batch, length, heads, dim = q.shape
     kv_heads = k.shape[2]
     padded = _padded_length(length)
-    # At 128 features noncausal Metal saves memory but regresses latency
-    # at 4096 tokens. Leave that tradeoff opt-in (see BENCHMARKS.md).
+    left, right, windowed = _window_bounds(length, causal, window_size)
+    causal = right == 0
+    # Wide windows use the dense thresholds. Narrow windows skip enough
+    # blocks to benefit at shorter lengths (see BENCHMARKS.md).
     use_by_default = length >= 2048 if causal else dim == 64 and length >= 4096
+    if windowed and left + right + 1 <= length // 2:
+        use_by_default = length >= 1024
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
     if (
         mode == "0"
@@ -291,7 +330,7 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale):
         or any(t.dtype != q.dtype or t.device != q.device for t in (k, v, dout))
     ):
         return None
-    kernel = _kernel(q.dtype, dim, length)
+    kernel = _kernel(q.dtype, dim, length, windowed)
     if kernel is None:
         return None
     # Pack into BHSD with enough storage for every 8x8 load/store.
@@ -311,7 +350,7 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale):
             *inputs,
             *outputs,
             stats,
-            [padded, length, int(causal), kv, heads // kv_heads],
+            [padded, length, int(causal), kv, heads // kv_heads, left, right],
             float(softmax_scale if softmax_scale is not None else dim**-0.5),
             threads=(padded // 8 * 32, batch * output_heads),
             group_size=(128, 1),

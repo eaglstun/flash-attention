@@ -14,12 +14,14 @@ if not torch.backends.mps.is_available():
 MODE = "FLASH_ATTENTION_MPS_METAL_BACKWARD"
 
 
-def _check_public_grads(inputs, g, actual, causal):
+def _check_public_grads(inputs, g, actual, causal, window_size=(None, None)):
     dtype = g.dtype
 
     def oracle(upcast):
         leaves = [x.detach().requires_grad_() for x in inputs]
-        out, _ = attention_ref(*leaves, causal=causal, upcast=upcast, reorder_ops=not upcast)
+        out, _ = attention_ref(
+            *leaves, causal=causal, window_size=window_size, upcast=upcast, reorder_ops=not upcast
+        )
         return torch.autograd.grad(out, leaves, g)
 
     for name, grad, ref, pt in zip(("dq", "dk", "dv"), actual, oracle(True), oracle(False)):
@@ -103,6 +105,37 @@ def test_grouped_backward(require_metal, dtype, causal, packed, dim, length, q_h
         out = flash_attn_func(*inputs, causal=causal)
         actual = torch.autograd.grad(out, inputs, g.to("mps"))
     _check_public_grads((q, *kv.unbind(2)), g, actual, causal)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dim,length,kv_heads", [(64, 96, 4), (64, 129, 2), (128, 128, 2), (128, 159, 1)]
+)
+@pytest.mark.parametrize(
+    "causal,window",
+    [
+        (True, (1, 9)),
+        (True, (32, -1)),
+        (False, (0, 0)),
+        (False, (7, 2)),
+        (False, (31, 65)),
+        (False, (-1, 3)),
+        (False, (4, -1)),
+    ],
+)
+def test_window_backward(require_metal, dtype, dim, length, kv_heads, causal, window):
+    """Exercise both tile widths and asymmetric, causal and unbounded sides."""
+    torch.manual_seed(31)
+    q, k, v, g = [torch.randn(2, length, h, dim).to(dtype) for h in (4, kv_heads, kv_heads, 4)]
+    qm = q.to("mps").requires_grad_()
+    kv = torch.stack((k, v), dim=2).to("mps").requires_grad_()
+    out = flash_attn_kvpacked_func(qm, kv, causal=causal, window_size=window)
+    dq, dkv = torch.autograd.grad(out, (qm, kv), g.to("mps"))
+    dk, dv = dkv.unbind(2)
+    bounds = tuple(None if w < 0 else w for w in window)
+    _check_public_grads((q, k, v), g, (dq, dk, dv), causal, bounds)
+    if window == (0, 0):
+        assert not dq.any() and not dk.any()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -196,21 +229,75 @@ def test_partial_tile_default(monkeypatch, dim, length, causal):
         torch.testing.assert_close(grad.cpu(), expected, atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.parametrize(
+    "dim,length,causal,window,index",
+    [
+        (64, 1024, True, (1, 11), 33),
+        (128, 1025, False, (13, 32), 63),
+        (64, 1025, False, (65, 7), 1024),
+    ],
+)
+def test_window_default(monkeypatch, dim, length, causal, window, index):
+    """Check inclusive ends and zero gradients outside one query's visible slice."""
+    if not hasattr(torch.mps, "compile_shader"):
+        pytest.skip("torch.mps.compile_shader unavailable")
+    monkeypatch.delenv(MODE, raising=False)
+    torch.manual_seed(114)
+    q, k, v = [torch.randn(1, length, 1, dim).half() for _ in range(3)]
+    g = torch.zeros_like(q)
+    g[:, index] = torch.randn_like(g[:, index])
+    left, right = window
+    lo, hi = max(0, index - left), min(length, index + 1 + (0 if causal else right))
+    leaves = [x.float().requires_grad_() for x in (q, k, v)]
+    qr, kr, vr = leaves
+    scores = (qr[:, index : index + 1, 0] @ kr[:, lo:hi, 0].transpose(1, 2)) * 0.17
+    out = scores.softmax(-1) @ vr[:, lo:hi, 0]
+    ref = torch.autograd.grad(out, leaves, g[:, index : index + 1, 0].float())
+
+    result = metal_backward.dense_backward(
+        *(x.to("mps") for x in (g, q, k, v)),
+        causal=causal,
+        softmax_scale=0.17,
+        window_size=tuple(torch.tensor(w) for w in window),
+    )
+    assert result is not None
+    for actual, expected in zip(result, ref):
+        torch.testing.assert_close(actual.cpu(), expected, atol=2e-5, rtol=2e-5)
+    for grad in result[1:]:
+        assert not grad[:, :lo].any() and not grad[:, hi:].any()
+
+
 def test_fallback(monkeypatch):
     def should_not_compile(*args):
         pytest.fail("ineligible shape reached the Metal compiler")
 
     monkeypatch.setattr(metal_backward, "_kernel", should_not_compile)
 
-    def check(length, dim=64, dtype=torch.float16, kv_heads=2, kv_length=None, q_heads=2):
+    def check(
+        length,
+        dim=64,
+        dtype=torch.float16,
+        kv_heads=2,
+        kv_length=None,
+        q_heads=2,
+        window=(None, None),
+    ):
         q = torch.empty(1, length, q_heads, dim, dtype=dtype, device="mps")
         k = torch.empty(1, kv_length or length, kv_heads, dim, dtype=dtype, device="mps")
-        assert metal_backward.dense_backward(q, q, k, k, causal=False, softmax_scale=None) is None
+        assert (
+            metal_backward.dense_backward(
+                q, q, k, k, causal=False, softmax_scale=None, window_size=window
+            )
+            is None
+        )
 
     monkeypatch.setenv(MODE, "0")
     check(4096)
     monkeypatch.delenv(MODE, raising=False)
     check(1024)
+    check(1023, window=(256, 0))
+    check(1024, window=(256, 256))
+    check(4096, dim=128, window=(4096, 4096))
     check(2048)
     check(4096, dim=128)
     check(4095)
@@ -224,11 +311,12 @@ def test_fallback(monkeypatch):
     check(128, q_heads=6, kv_heads=4)
     check(128, kv_heads=0)
     check(128, kv_length=256)
+    check(128, kv_length=256, window=(8, 7))
 
 
 def test_unavailable_compiler(monkeypatch):
     monkeypatch.setenv(MODE, "1")
-    monkeypatch.setattr(metal_backward, "_kernel", lambda dtype, dim, length: None)
+    monkeypatch.setattr(metal_backward, "_kernel", lambda dtype, dim, length, windowed: None)
     q = torch.randn(1, 64, 1, 64, device="mps", dtype=torch.float16, requires_grad=True)
     out = flash_attn_func(q, q, q, causal=True)
     grad = torch.autograd.grad(out.sum(), q)[0]

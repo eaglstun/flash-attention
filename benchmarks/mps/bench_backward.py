@@ -61,6 +61,13 @@ if __name__ == "__main__":
         metavar="N",
         help="Sequence lengths to test with --compare-metal (default 1024 2048 4096)",
     )
+    parser.add_argument(
+        "--window-size",
+        type=int,
+        nargs=2,
+        metavar=("LEFT", "RIGHT"),
+        help="FA2 radii for --compare-metal. The causal run sets RIGHT to zero.",
+    )
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument(
         "--compare-metal",
@@ -70,6 +77,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.lengths and (not args.compare_metal or min(args.lengths) < 1):
         parser.error("--lengths needs --compare-metal and positive lengths")
+    if args.window_size and not args.compare_metal:
+        parser.error("--window-size needs --compare-metal")
     dtype = torch.bfloat16 if args.bf16 else torch.float16
     print(f"PyTorch {torch.__version__}, {dtype}, h=8, kv={args.kv_heads}, d={args.head_dim}")
     run = partial(benchmark, head_dim=args.head_dim, kv_heads=args.kv_heads)
@@ -78,13 +87,16 @@ if __name__ == "__main__":
 
         modes = ["0", "1"] if args.compare_metal == "baseline-first" else ["1", "0"]
         for length in args.lengths or (1024, 2048, 4096):
-            if metal_backward._kernel(dtype, args.head_dim, length) is None:
-                parser.error("Metal backward is unavailable on this device or PyTorch build")
             for causal in (True, False):
+                left, right = args.window_size or (-1, -1)
+                window = (left, 0 if causal and args.window_size else right)
+                _, _, windowed = metal_backward._window_bounds(length, causal, window)
+                if metal_backward._kernel(dtype, args.head_dim, length, windowed) is None:
+                    parser.error("Metal backward is unavailable on this device or PyTorch build")
                 for mode in modes:
                     os.environ["FLASH_ATTENTION_MPS_METAL_BACKWARD"] = mode
                     print("Metal" if mode == "1" else "Baseline", flush=True)
-                    run(1, length, dtype, args.iters, causal=causal)
+                    run(1, length, dtype, args.iters, causal=causal, window_size=window)
         raise SystemExit(0)
     for batch, length in [(2, 1024), (2, 2048), (1, 4096)]:
         run(batch, length, dtype, args.iters, causal=True)
