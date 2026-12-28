@@ -1,8 +1,101 @@
-# FlashAttention
+# FlashAttention for Apple Silicon
 
-This repository provides the official implementation of FlashAttention and
-FlashAttention-2 from the
-following papers.
+**Run and train transformer models on your Mac using the FlashAttention-2
+and FlashAttention-4 Python APIs.** This fork of
+[Dao-AILab/flash-attention](https://github.com/Dao-AILab/flash-attention)
+adds support for the GPU in your Mac through PyTorch’s Metal Performance
+Shaders (MPS) backend.
+
+## What does FlashAttention do?
+
+Attention lets each token weigh information from other tokens. For a sequence
+of 4,096 tokens, a full table of attention scores has **16,777,216 entries**.
+That's for one attention head. (Heads tend to travel in packs.)
+
+FlashAttention computes exact attention in small blocks, keeping a running
+result as it goes. That saves the GPU from writing out the whole table and
+reading it back.
+
+## Why fork it?
+
+A model that imports `flash_attn` often expects a CUDA GPU. Your Mac speaks
+Metal. This fork lets you keep familiar calls like `flash_attn_func(q, k, v)`
+when your tensors live on `"mps"`. It handles both the forward pass for
+inference and the backward pass that computes gradients for training.
+
+The rest of your model still needs to support MPS. Check the
+[feature matrix](docs/apple_silicon/MPS_STATUS.md) for limits such as dropout
+and paged KV caches.
+
+[Mac quick start](#apple-silicon-metalmps-support) ·
+[Mac benchmarks](docs/apple_silicon/BENCHMARKS.md) ·
+[CUDA and ROCm](#installation-and-features) ·
+[Original papers](#original-papers)
+
+## Apple Silicon (Metal/MPS) Support
+
+Use Python 3.10 or later in a fresh environment. Run these commands from
+the root of **this fork**. The package in `.` supplies FA2 and the shared Mac
+backend. The package in `./flash_attn/cute` adds the FA4 interface.
+
+```sh
+python -m pip install torch einops packaging wheel 'setuptools>=75' 'setuptools-scm>=8'
+python -m pip install --no-build-isolation . ./flash_attn/cute
+```
+
+Try a forward and backward pass. The four dimensions are batch size, tokens,
+attention heads and numbers per head.
+
+```python
+import torch
+from flash_attn import flash_attn_func
+
+q, k, v = (
+    torch.randn(2, 512, 8, 64, dtype=torch.float16, device="mps", requires_grad=True)
+    for _ in range(3)
+)
+out = flash_attn_func(q, k, v, causal=True)
+out.float().square().mean().backward()
+print(out.device, q.grad.shape)  # mps:0 torch.Size([2, 512, 8, 64])
+```
+
+☞ **Take a peek.** With `causal=True`, the first token can see only itself.
+It gives its own value 100% of the vote. Try this right after the example.
+
+```python
+torch.testing.assert_close(out[:, 0], v[:, 0])
+```
+
+For FA4, use the same tensors with the `flash_attn.cute` import.
+
+```python
+from flash_attn.cute import flash_attn_func as flash_attn_4
+
+out4, lse = flash_attn_4(q, k, v, causal=True, return_lse=True)
+```
+
+FA2 selects MPS automatically when the CUDA extension is unavailable and MPS
+is available. Set `FLASH_ATTENTION_BACKEND=mps` to force it. FA4 dispatches
+by tensor device. Both use PyTorch scaled dot product attention when possible
+and a chunked implementation for features such as softcap. FA4 supports
+gradients through `learnable_sink` and the returned log-sum-exp.
+For long, dense FP16 or BF16 sequences with head dimension 64, FA2 can
+use a [fused Metal backward](docs/apple_silicon/MPS_STATUS.md#fused-metal-backward)
+to reduce training memory.
+
+Limitations include dropout, paged KV, rotary embedding inside the KV cache,
+CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,
+MLA and `torch.compile` capture. With zero dropout, FA2's
+`return_attn_probs=True` returns a real log-sum-exp and an empty dropout mask.
+
+See the [feature matrix](docs/apple_silicon/MPS_STATUS.md),
+[benchmarks](docs/apple_silicon/BENCHMARKS.md) and
+[port history](docs/apple_silicon/PORT_PLAN.md).
+
+## Original papers
+
+[Dao-AILab](https://github.com/Dao-AILab/flash-attention) maintains the
+official implementation. The original papers and GPU documentation follow.
 
 **FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness**  
 Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, Christopher Ré  
@@ -109,6 +202,9 @@ out = flash_attn_func(q, k, v, causal=True)
 
 ## Installation and features
 
+The requirements below apply to CUDA and ROCm. On a Mac, use the
+[Apple Silicon instructions](#apple-silicon-metalmps-support).
+
 **Requirements:**
 
 - CUDA toolkit or ROCm toolkit
@@ -163,48 +259,6 @@ FlashAttention-2 with CUDA currently supports:
 1. Ampere, Ada, or Hopper GPUs (e.g., A100, RTX 3090, RTX 4090, H100). For Turing GPUs (T4, RTX 2080), see the separate [flash-attention-turing](https://github.com/ssiu/flash-attention-turing) repo, which supports a core subset of FlashAttention features on Turing.
 2. Datatype fp16 and bf16 (bf16 requires Ampere, Ada, or Hopper GPUs).
 3. All head dimensions up to 256. ~~Head dim > 192 backward requires A100/A800 or H100/H800~~. Head dim 256 backward now works on consumer GPUs (if there's no dropout) as of flash-attn 2.5.5.
-
-### Apple Silicon (Metal/MPS) Support
-
-This fork supports the FlashAttention-2 and FlashAttention-4 Python APIs on
-Apple Silicon Macs through PyTorch MPS. Install both packages from the root of
-this checkout using an environment with Python 3.10 or later.
-
-```sh
-python -m pip install torch einops packaging wheel 'setuptools>=75' 'setuptools-scm>=8'
-python -m pip install --no-build-isolation . ./flash_attn/cute
-```
-
-The root package provides FA2 and the shared MPS backend. The second package
-adds the FA4 interface. Neither build needs a CUDA toolkit on a Mac with an
-MPS-enabled PyTorch build.
-
-```python
-import torch
-from flash_attn import flash_attn_func
-from flash_attn.cute import flash_attn_func as flash_attn_4
-
-q, k, v = (torch.randn(2, 512, 8, 64, dtype=torch.float16, device="mps",
-                      requires_grad=True) for _ in range(3))
-out = flash_attn_func(q, k, v, causal=True)
-out.float().square().mean().backward()
-out4, lse = flash_attn_4(q, k, v, causal=True, return_lse=True)
-```
-
-FA2 selects MPS automatically when the CUDA extension is unavailable and MPS
-is available. Set `FLASH_ATTENTION_BACKEND=mps` to force it. FA4 dispatches
-by tensor device. Both use PyTorch scaled dot product attention when possible
-and a chunked implementation for features such as softcap. FA4 supports
-gradients through `learnable_sink` and the returned log-sum-exp.
-
-Limitations include dropout, paged KV, rotary embedding inside the KV cache,
-CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,
-MLA and `torch.compile` capture. With zero dropout, FA2's
-`return_attn_probs=True` returns a real log-sum-exp and an empty dropout mask.
-
-See the [feature matrix](docs/apple_silicon/MPS_STATUS.md),
-[benchmarks](docs/apple_silicon/BENCHMARKS.md) and
-[port history](docs/apple_silicon/PORT_PLAN.md).
 
 ### AMD ROCm Support
 

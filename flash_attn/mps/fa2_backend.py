@@ -44,7 +44,7 @@ Perf-only knobs (``num_splits``, ``deterministic``, ``zero_tensors``,
 
 import torch
 
-from flash_attn.mps import core
+from flash_attn.mps import core, metal_backward
 from flash_attn.mps.core import mps_flash_attn_func
 from flash_attn.mps.varlen import mps_flash_attn_varlen
 
@@ -290,9 +290,9 @@ def bwd(
     reads gradients through those tensors; only ``softmax_d`` is consumed from
     the return value).
 
-    Differentiate one SDPA call for short, simple cases. Otherwise enter
-    the core's chunked backward directly. Neither path reads ``softmax_lse``
-    or ``rng_state``.
+    Try the tiled Metal backward for dense self-attention, then fall back to
+    direct SDPA autograd or chunked recomputation. None of these paths
+    read ``softmax_lse`` or ``rng_state``.
 
     Returns:
         (dq, dk, dv, softmax_d)
@@ -315,6 +315,15 @@ def bwd(
         dv.zero_()
         return dq, dk, dv, _softmax_d_dense(dout, out, seqlen_q)
     window = _window(window_size_left, window_size_right)
+    if softcap == 0.0 and alibi_slopes is None and window == (None, None):
+        grads = metal_backward.dense_backward(
+            dout, q, k, v, causal=causal, softmax_scale=softmax_scale
+        )
+        if grads is not None:
+            for dst, grad in zip((dq, dk, dv), grads):
+                dst.copy_(grad)
+            return dq, dk, dv, _softmax_d_dense(dout, out, seqlen_q)
+
     # Long causal/local sequences can skip entire KV regions. For other
     # masks keep the direct SDPA path within the core's autograd budget.
     # Going through MPSFlashAttnFunc here would compute an additional

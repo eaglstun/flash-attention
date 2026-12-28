@@ -20,21 +20,16 @@ and skips the CUDA extension and submodules.
 
 ## What this is
 
-A **second backend behind the frozen FlashAttention API**, written in plain
-differentiable PyTorch on MPS. It is **not** a port of the CUDA kernels — CuTe
-DSL has no Metal target, and `nvidia-cutlass-dsl` ships Linux-only wheels.
-There is exactly **one implementation of the attention math**
-(`flash_attn/mps/core.py`, fp32 accumulation everywhere, memory-bounded),
-verified against a CPU (and fp64) oracle by ~950 parity tests in
-`tests/mps/`. Since Phase 3b the fp16/bf16 fast paths ride Apple's fused
-SDPA where the semantics are mask-shaped: the forward computes `out` with
-SDPA and any requested `lse` with a separate streaming fp32 pass (QK^T but
-never V, softmax-kernel reduction, O(seqlen·block) memory), and the
-Q-chunked recompute backward differentiates SDPA per chunk with masks/bias
-built by the same `_build_score_mask`/`_alibi_bias` used everywhere. The
-chunked online-softmax core remains the path for softcap / ALiBi(fwd) /
-learnable_sink, for fp32 (see the dtype gate below), and for gradients
-arriving through lse. Both public seams are thin adapters over that core:
+The MPS backend shares a PyTorch implementation across FA2 and FA4 in
+`flash_attn/mps/core.py`. FA2 also has a [fused Metal backward](#fused-metal-backward)
+for long dense sequences. Both paths accumulate in fp32 and use CPU
+references for gradient tests in `tests/mps/`.
+
+For standard masks the forward computes `out` with PyTorch SDPA and any
+requested `lse` in a separate streaming fp32 pass. The PyTorch backward
+can differentiate SDPA in query chunks using the same masks and biases as
+the forward. The online softmax implementation also handles softcap,
+ALiBi in the forward, learnable sinks, fp32 and gradients through LSE.
 
 | Seam                                    | Entry points                                                                                                            | Adapter                                                                                                                                         |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -67,7 +62,7 @@ appears anywhere, forward or backward. Pinned by
 | ------------------------------------------------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | forward, fp16 / bf16 / fp32                                                                      | ✅     | fp32 accumulation always; error budget ≤ the suite's own 2× in-dtype-torch bound. fp16/bf16 with mask-shaped flags (Phase 3b): SDPA `out` + streaming fp32 lse — 3-7× of raw SDPA instead of an order of magnitude off                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | causal (bottom-right aligned), MHA / GQA / MQA                                                   | ✅     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| **backward / training**                                                                          | 🟡     | correct gradients via memory-flat **Q-chunked recompute**; since Phase 3b each fp16/bf16 chunk recomputes through SDPA on fp32 leaves (masks/ALiBi bias from the same builders as the forward) — ~2.5× the manual recompute; softcap / learnable*sink / gradients-through-lse and fp32 keep the manual differentiable core. `dq/dk/dv` are filled in place per the C-extension ABI, including through the packed variants' `dqkv[:, :, i]` views. `seqlen_k == 1` always takes the manual path: single-key softmax gives \_exactly* zero dq/dk, and the manual recompute preserves the exact cancellation                                                                          |
+| **backward / training** | 🟡 | [Fused Metal](#fused-metal-backward) on eligible dense inputs, otherwise direct SDPA or Q-chunked recomputation. The backend fills preallocated gradients in place, including the views used by packed variants. Single-key attention preserves exact zero dQ and dK. |
 | sliding window / local attention (`window_size`)                                                 | ✅     | FA2 encoding (negative = infinite) translated at the seam                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | softcap                                                                                          | ✅     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ALiBi (`alibi_slopes`, `(h,)` or `(b, h)`)                                                       | ✅     | for causal ALiBi the CUDA kernel uses a row-shifted bias; output and gradients are identical, `lse` differs by a per-row constant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -101,6 +96,27 @@ appears anywhere, forward or backward. Pinned by
 | MLA (`qv`, hdim-512 absorption), `gather_kv_indices` / top-k                                                                                                                                  | ❌      | raises                                                                                                                                  |
 | fp8                                                                                                                                                                                           | ❌      | not applicable on MPS (no fp8 torch support); dtype never reaches the backend                                                           |
 
+## Fused Metal backward
+
+FA2 selects `flash_attn/mps/metal_backward.py` for dense fp16 or bf16
+multi-head attention when Q, K, V and the output gradient have equal shapes,
+the padded head dimension is 64 and the sequence length is a multiple of 32.
+The default minimum length is 2,048 tokens for causal attention and 4,096
+for noncausal attention. Local windows, ALiBi, softcap, grouped heads,
+variable lengths and FA4 use their existing implementations.
+
+PyTorch compiles the embedded Metal source on first use per dtype. The
+backend checks the device's SIMD matrix layout once. If the compiler or
+layout is unavailable, FA2 uses its PyTorch fallback. The first dispatch
+computes dQ and three fp32 statistics per query. The second computes dK
+and dV. Both use 8 × 32 tiles, with one writer per gradient element.
+Temporary storage grows linearly with sequence length.
+
+Set `FLASH_ATTENTION_MPS_METAL_BACKWARD=0` to disable this path or `=1` to
+try it at shorter lengths. All shape and feature checks still apply.
+See the [backward measurements](BENCHMARKS.md#fused-metal-backward)
+for timing variability and sampled memory use.
+
 ## Performance caveats, stated plainly
 
 - **`out` rides Apple's fused SDPA wherever the flags are mask-shaped**
@@ -129,7 +145,7 @@ appears anywhere, forward or backward. Pinned by
   return lse). The residual gap IS the fp32 discipline: scores for lse are
   computed and reduced in fp32, full stop — a "fast" fp16 lse would be a
   silently-wrong lse.
-- **FA2 dense backward** uses chunks of up to 512 queries for fp16/bf16
+- **FA2 dense backward on the PyTorch fallback** uses chunks of up to 512 queries for fp16/bf16
   causal and local attention from 1,024 queries onward. It differentiates
   only the visible K/V slices and accumulates overlapping gradients in fp32.
   Softcap, ALiBi and inputs above the direct SDPA budget also enter the
