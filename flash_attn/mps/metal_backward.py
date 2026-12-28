@@ -60,7 +60,7 @@ template<bool KV>
 inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                      device const INPUT_TYPE* c, device const INPUT_TYPE* e,
                      device float* dx, device float* dy, device float4* stats,
-                     uint n, bool causal, float scale, uint heads_per_kv,
+                     uint n, uint valid, bool causal, float scale, uint heads_per_kv,
                      uint2 group, uint lane) {
     const uint base = group.x * 8;
     const uint diagonal = base / B * B;
@@ -119,6 +119,10 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
             for (uint l = 0; l < blocks; ++l) {
                 uint k = j + l * 8 + col(lane);
                 float2 s = pair_of(p[l]) * scale;
+                // Exclude padded keys in dQ and padded queries in dK/dV.
+                if (HAS_TAIL && j + B > valid) {
+                    s = select(s, float2(-INFINITY), uint2(k, k + 1) >= valid);
+                }
                 if (causal && j == diagonal) {
                     uint2 cols = uint2(k, k + 1);
                     s = select(s, float2(-INFINITY), KV ? cols < r : cols > r);
@@ -188,7 +192,10 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
         ulong offset = (head + base) * D + t * 8;
         if (KV) simdgroup_store(aux[t], dy + offset, D);
         else pair_of(acc[t]) -= delta * pair_of(aux[t]);
-        pair_of(acc[t]) *= scale * inv;
+        // With one key the softmax is constant. Avoid cancellation noise
+        // in dQ and dK when the short-sequence override is enabled.
+        if (HAS_TAIL && valid == 1) pair_of(acc[t]) = float2(0);
+        else pair_of(acc[t]) *= scale * inv;
         simdgroup_store(acc[t], dx + offset, D);
     }
 }
@@ -206,22 +213,31 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
                            uint2 tid [[thread_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
     uint2 group = uint2(tid.x / 32, tid.y);
-    if (args[2])
-        backward<true>(k, v, q, dout, dk, dv, stats, args[0], args[1], scale, args[3], group, lane);
+    const uint stride = args[0], valid = args[1], heads_per_kv = args[4];
+    const bool causal = args[2];
+    if (args[3])
+        backward<true>(k, v, q, dout, dk, dv, stats, stride, valid,
+                       causal, scale, heads_per_kv, group, lane);
     else
-        backward<false>(q, dout, k, v, dq, dv, stats, args[0], args[1], scale, args[3], group, lane);
+        backward<false>(q, dout, k, v, dq, dv, stats, stride, valid,
+                        causal, scale, heads_per_kv, group, lane);
 }
 """
 
 
+def _padded_length(length):
+    # Four SIMD groups of eight rows need a full threadgroup's worth of storage.
+    return (length + 31) // 32 * 32
+
+
 def _kernel(dtype, dim, length):
-    # Keep every load in bounds for lengths like 96 without padding the inputs.
-    block_rows = 64 if dim == 128 and length % 64 == 0 else 32
-    return _compile_kernel(dtype, dim, block_rows)
+    padded = _padded_length(length)
+    block_rows = 64 if dim == 128 and padded % 64 == 0 else 32
+    return _compile_kernel(dtype, dim, block_rows, padded != length)
 
 
-@functools.lru_cache(maxsize=6)
-def _compile_kernel(dtype, dim, block_rows):
+@functools.lru_cache(maxsize=12)
+def _compile_kernel(dtype, dim, block_rows, has_tail):
     if not hasattr(torch.mps, "compile_shader"):
         return None
     try:
@@ -231,6 +247,7 @@ def _compile_kernel(dtype, dim, block_rows):
             _SOURCE.replace("INPUT_TYPE", input_type)
             .replace("HEAD_DIM", str(dim))
             .replace("BLOCK_ROWS", str(block_rows))
+            .replace("HAS_TAIL", "true" if has_tail else "false")
         )
         lib = torch.mps.compile_shader(source)
         # Resolve both pipelines now. Some devices accept the source but
@@ -251,6 +268,7 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale):
     """Return fp32 gradients in BSHD order, or None to use the torch path."""
     batch, length, heads, dim = q.shape
     kv_heads = k.shape[2]
+    padded = _padded_length(length)
     # At 128 features noncausal Metal saves memory but regresses latency
     # at 4096 tokens. Leave that tradeoff opt-in (see BENCHMARKS.md).
     use_by_default = length >= 2048 if causal else dim == 64 and length >= 4096
@@ -269,28 +287,35 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale):
         or v.shape != k.shape
         or dout.shape != q.shape
         or not length
-        or length % 32
-        or length > (2**32 - 1) // dim
+        or padded > (2**32 - 1) // dim
         or any(t.dtype != q.dtype or t.device != q.device for t in (k, v, dout))
     ):
         return None
     kernel = _kernel(q.dtype, dim, length)
     if kernel is None:
         return None
-    # Keep packed views and nonzero storage offsets out of the shader ABI.
-    inputs = [t.transpose(1, 2).contiguous() for t in (q, k, v, dout)]
-    inputs = [t.clone() if t.storage_offset() else t for t in inputs]
+    # Pack into BHSD with enough storage for every 8x8 load/store.
+    # Only the logical length participates in the softmax.
+    inputs = [t.transpose(1, 2) for t in (q, k, v, dout)]
+    if padded != length:
+        pad = (0, 0, 0, padded - length)
+        inputs = [torch.nn.functional.pad(t, pad).contiguous() for t in inputs]
+    else:
+        inputs = [t.contiguous() for t in inputs]
+        inputs = [t.clone() if t.storage_offset() else t for t in inputs]
     outputs = [torch.empty_like(t, dtype=torch.float32) for t in inputs[:3]]
-    stats = torch.empty((batch, heads, length, 4), device=q.device, dtype=torch.float32)
+    stats = torch.empty((batch, heads, padded, 4), device=q.device, dtype=torch.float32)
     # Four SIMD groups per threadgroup, each responsible for eight rows.
     for kv, output_heads in enumerate((heads, kv_heads)):
         kernel(
             *inputs,
             *outputs,
             stats,
-            [length, int(causal), kv, heads // kv_heads],
+            [padded, length, int(causal), kv, heads // kv_heads],
             float(softmax_scale if softmax_scale is not None else dim**-0.5),
-            threads=(length // 8 * 32, batch * output_heads),
+            threads=(padded // 8 * 32, batch * output_heads),
             group_size=(128, 1),
         )
+    if padded != length:
+        outputs = [x[:, :, :length] for x in outputs]
     return tuple(x.transpose(1, 2) for x in outputs)

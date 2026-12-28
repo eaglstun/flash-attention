@@ -83,6 +83,8 @@ For long, dense FP16 or BF16 sequences with head dimension 64 or 128, FA2 can
 use a [fused Metal backward](docs/apple_silicon/MPS_STATUS.md#fused-metal-backward)
 to reduce training memory. This includes grouped-query attention (GQA) and
 multi-query attention (MQA), where several query heads share keys and values.
+Query and KV sequences can have any matching length, including odd lengths
+like 4,097. The backend handles the final partial tile for you.
 
 Limitations include dropout, paged KV, rotary embedding inside the KV cache,
 CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,
