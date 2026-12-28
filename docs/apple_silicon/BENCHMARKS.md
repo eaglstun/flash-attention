@@ -761,3 +761,40 @@ opt-in for this head dimension.
 PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim 128 --compare-metal baseline-first --iters 9
 PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim 128 --compare-metal metal-first --iters 9
 ```
+
+### Grouped-query attention
+
+On an M4 Max with PyTorch 2.16.0, eight query heads shared two KV heads.
+The public FA2 backward used fp16 and batch size 1. Each run used three
+warmups and seven synchronized iterations. The table gives the range of
+median times from two runs in opposite orders. The memory columns sample
+extra live PyTorch allocations and can miss brief peaks.
+
+| Head dimension | Tokens | Attention | PyTorch ms | Metal ms | PyTorch MiB | Metal MiB |
+|---|---:|---|---:|---:|---:|---:|
+| 64 | 2048 | causal | 14.5–14.9 | 8.0–8.5 | 102 | 3–17 |
+| 64 | 4096 | causal | 54.9–63.6 | 15.4–25.8 | 197–207 | 16–18 |
+| 64 | 4096 | noncausal | 79.7–95.6 | 39.0–42.8 | 1086–1109 | 18–24 |
+| 128 | 2048 | causal | 23.4–32.7 | 16.1–17.0 | 134–136 | 12–24 |
+| 128 | 4096 | causal | 33.6–103.5 | 38.0–58.2 | 255 | 32–48 |
+| 128 | 4096 | noncausal | 31.5–127.0 | 84.1–167.1 | 1148–1172 | 20–32 |
+
+Results varied under load, especially at head dimension 128. At 4,096
+tokens with 128-wide heads, causal backward was faster in one run and
+slower in the other. Noncausal backward used over 1 GiB less sampled
+memory but was slower in both runs, so it remains opt-in at that width.
+The [dispatch thresholds](MPS_STATUS.md#fused-metal-backward) apply to MHA,
+GQA and MQA.
+
+To repeat these runs, use the following commands from the repository root.
+Use `--kv-heads 1` to measure multi-query attention or omit the option for
+eight independent KV heads.
+
+```sh
+for dim in 64 128; do
+    for order in baseline-first metal-first; do
+        PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim "$dim" \
+            --kv-heads 2 --compare-metal "$order" --iters 7
+    done
+done
+```

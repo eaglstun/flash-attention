@@ -81,7 +81,8 @@ and a chunked implementation for features such as softcap. FA4 supports
 gradients through `learnable_sink` and the returned log-sum-exp.
 For long, dense FP16 or BF16 sequences with head dimension 64 or 128, FA2 can
 use a [fused Metal backward](docs/apple_silicon/MPS_STATUS.md#fused-metal-backward)
-to reduce training memory.
+to reduce training memory. This includes grouped-query attention (GQA) and
+multi-query attention (MQA), where several query heads share keys and values.
 
 Limitations include dropout, paged KV, rotary embedding inside the KV cache,
 CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,

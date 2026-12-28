@@ -5,6 +5,8 @@ w = exp(score - row_max). With Z = sum(w) and dP = dout @ V.T, it computes
 delta = sum(w * dP) / Z and dQ = scale * ((w * dP) @ K - delta * (w @ K)) / Z.
 Only (row_max, 1/Z, delta) survive per query. The dK/dV dispatch streams
 Q/dout and uses these statistics to reconstruct P and dS = P * (dP - delta).
+For grouped and multi-query attention, each KV tile accumulates contributions
+from all its query heads in fp32 before storing the shared gradients.
 Neither dispatch needs the forward LSE or a sequence-by-sequence buffer.
 """
 
@@ -58,15 +60,18 @@ template<bool KV>
 inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                      device const INPUT_TYPE* c, device const INPUT_TYPE* e,
                      device float* dx, device float* dy, device float4* stats,
-                     uint n, bool causal, float scale, uint2 group, uint lane) {
+                     uint n, bool causal, float scale, uint heads_per_kv,
+                     uint2 group, uint lane) {
     const uint base = group.x * 8;
     const uint diagonal = base / B * B;
     const ulong head = ulong(group.y) * n;
     a += (head + base) * D;
     b += (head + base) * D;
-    c += head * D;
-    e += head * D;
-    stats += head;
+    // Flattening batch and heads preserves contiguous groups. In dQ,
+    // group.y indexes Q. In dK/dV it indexes the shared KV head.
+    const ulong q_row = KV ? head * heads_per_kv : head;
+    const ulong kv_row = KV ? head : ulong(group.y / heads_per_kv) * n;
+    stats += q_row;
     // Each 8x8 fragment spans eight features of the same eight rows.
     constexpr uint tiles = HEAD_DIM / 8;
     constexpr uint blocks = BLOCK_ROWS / 8;
@@ -80,86 +85,93 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     }
     const uint r = base + row(lane);
     const uint end = causal && !KV ? diagonal + B : n;
-    for (uint j = causal && KV ? diagonal : 0; j < end; j += B) {
-        Tile p[blocks], ds[blocks];
-        #pragma unroll
-        for (uint l = 0; l < blocks; ++l) {
-            p[l] = Tile(0.0f);
-            ds[l] = Tile(0.0f);
-        }
-        // Reuse one pair of fragments across all columns of the score
-        // tile. Keeping two complete 128-wide rows live costs registers.
-        #pragma unroll
-        for (uint t = 0; t < tiles; ++t) {
-            InputTile x, y;
-            simdgroup_load(x, a + t * 8, D);
-            simdgroup_load(y, b + t * 8, D);
+    const uint streams = KV ? heads_per_kv : 1;
+    for (uint h = 0; h < streams; ++h) {
+        const ulong start = KV ? q_row + ulong(h) * n : kv_row;
+        device const INPUT_TYPE* lhs = c + start * D;
+        device const INPUT_TYPE* rhs = e + start * D;
+        for (uint j = causal && KV ? diagonal : 0; j < end; j += B) {
+            Tile p[blocks], ds[blocks];
             #pragma unroll
             for (uint l = 0; l < blocks; ++l) {
-                InputTile kt, vt;
-                const uint offset = (j + l * 8) * D + t * 8;
-                simdgroup_load(kt, c + offset, D, ulong2(0), true);
-                simdgroup_load(vt, e + offset, D, ulong2(0), true);
-                simdgroup_multiply_accumulate(p[l], x, kt, p[l]);
-                simdgroup_multiply_accumulate(ds[l], y, vt, ds[l]);
+                p[l] = Tile(0.0f);
+                ds[l] = Tile(0.0f);
             }
-        }
-        float peak = m;
-        #pragma unroll
-        for (uint l = 0; l < blocks; ++l) {
-            uint k = j + l * 8 + col(lane);
-            float2 s = pair_of(p[l]) * scale;
-            if (causal && j == diagonal) {
-                uint2 cols = uint2(k, k + 1);
-                s = select(s, float2(-INFINITY), KV ? cols < r : cols > r);
-            }
-            pair_of(p[l]) = s;
-            if (!KV) peak = max(peak, max(s.x, s.y));
-        }
-        if (!KV) {
-            // Online softmax. Keep both weighted dP*K and weighted K
-            // so the row correction can be applied after the last tile.
-            peak = row_max(peak);
-            float keep = exp(m - peak);
-            sums *= keep;
-            m = peak;
+            // Reuse one pair of fragments across all columns of the score
+            // tile. Keeping two complete 128-wide rows live costs registers.
             #pragma unroll
             for (uint t = 0; t < tiles; ++t) {
-                pair_of(acc[t]) *= keep;
-                pair_of(aux[t]) *= keep;
+                InputTile x, y;
+                simdgroup_load(x, a + t * 8, D);
+                simdgroup_load(y, b + t * 8, D);
+                #pragma unroll
+                for (uint l = 0; l < blocks; ++l) {
+                    InputTile kt, vt;
+                    const uint offset = (j + l * 8) * D + t * 8;
+                    simdgroup_load(kt, lhs + offset, D, ulong2(0), true);
+                    simdgroup_load(vt, rhs + offset, D, ulong2(0), true);
+                    simdgroup_multiply_accumulate(p[l], x, kt, p[l]);
+                    simdgroup_multiply_accumulate(ds[l], y, vt, ds[l]);
+                }
             }
-        }
-        #pragma unroll
-        for (uint l = 0; l < blocks; ++l) {
-            float2 s = pair_of(p[l]);
-            float2 dp = pair_of(ds[l]);
-            float2 w, dw;
-            if (KV) {
-                uint k = j + l * 8 + col(lane);
-                float4 u = stats[k], v = stats[k + 1];
-                w = exp(s - float2(u.x, v.x)) * float2(u.y, v.y);
-                dw = w * (dp - float2(u.z, v.z));
-            } else {
-                w = exp(s - peak);
-                dw = w * dp;
-                sums += float2(w.x + w.y, dw.x + dw.y);
-            }
-            pair_of(p[l]) = w;
-            pair_of(ds[l]) = dw;
-        }
-        #pragma unroll
-        for (uint t = 0; t < tiles; ++t) {
+            float peak = m;
             #pragma unroll
             for (uint l = 0; l < blocks; ++l) {
-                InputTile keys, values;
-                uint offset = (j + l * 8) * D + t * 8;
-                simdgroup_load(keys, c + offset, D);
-                if (KV) simdgroup_load(values, e + offset, D);
-                simdgroup_multiply_accumulate(acc[t], ds[l], keys, acc[t]);
-                if (KV)
-                    simdgroup_multiply_accumulate(aux[t], p[l], values, aux[t]);
-                else
-                    simdgroup_multiply_accumulate(aux[t], p[l], keys, aux[t]);
+                uint k = j + l * 8 + col(lane);
+                float2 s = pair_of(p[l]) * scale;
+                if (causal && j == diagonal) {
+                    uint2 cols = uint2(k, k + 1);
+                    s = select(s, float2(-INFINITY), KV ? cols < r : cols > r);
+                }
+                pair_of(p[l]) = s;
+                if (!KV) peak = max(peak, max(s.x, s.y));
+            }
+            if (!KV) {
+                // Online softmax. Keep both weighted dP*K and weighted K
+                // so the row correction can be applied after the last tile.
+                peak = row_max(peak);
+                float keep = exp(m - peak);
+                sums *= keep;
+                m = peak;
+                #pragma unroll
+                for (uint t = 0; t < tiles; ++t) {
+                    pair_of(acc[t]) *= keep;
+                    pair_of(aux[t]) *= keep;
+                }
+            }
+            #pragma unroll
+            for (uint l = 0; l < blocks; ++l) {
+                float2 s = pair_of(p[l]);
+                float2 dp = pair_of(ds[l]);
+                float2 w, dw;
+                if (KV) {
+                    uint k = j + l * 8 + col(lane);
+                    device const float4* rows = stats + ulong(h) * n;
+                    float4 u = rows[k], v = rows[k + 1];
+                    w = exp(s - float2(u.x, v.x)) * float2(u.y, v.y);
+                    dw = w * (dp - float2(u.z, v.z));
+                } else {
+                    w = exp(s - peak);
+                    dw = w * dp;
+                    sums += float2(w.x + w.y, dw.x + dw.y);
+                }
+                pair_of(p[l]) = w;
+                pair_of(ds[l]) = dw;
+            }
+            #pragma unroll
+            for (uint t = 0; t < tiles; ++t) {
+                #pragma unroll
+                for (uint l = 0; l < blocks; ++l) {
+                    InputTile keys, values;
+                    uint offset = (j + l * 8) * D + t * 8;
+                    simdgroup_load(keys, lhs + offset, D);
+                    if (KV) simdgroup_load(values, rhs + offset, D);
+                    simdgroup_multiply_accumulate(acc[t], ds[l], keys, acc[t]);
+                    if (KV)
+                        simdgroup_multiply_accumulate(aux[t], p[l], values, aux[t]);
+                    else
+                        simdgroup_multiply_accumulate(aux[t], p[l], keys, aux[t]);
+                }
             }
         }
     }
@@ -195,9 +207,9 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
                            uint lane [[thread_index_in_simdgroup]]) {
     uint2 group = uint2(tid.x / 32, tid.y);
     if (args[2])
-        backward<true>(k, v, q, dout, dk, dv, stats, args[0], args[1], scale, group, lane);
+        backward<true>(k, v, q, dout, dk, dv, stats, args[0], args[1], scale, args[3], group, lane);
     else
-        backward<false>(q, dout, k, v, dq, dv, stats, args[0], args[1], scale, group, lane);
+        backward<false>(q, dout, k, v, dq, dv, stats, args[0], args[1], scale, args[3], group, lane);
 }
 """
 
@@ -238,6 +250,7 @@ def _compile_kernel(dtype, dim, block_rows):
 def dense_backward(dout, q, k, v, *, causal, softmax_scale):
     """Return fp32 gradients in BSHD order, or None to use the torch path."""
     batch, length, heads, dim = q.shape
+    kv_heads = k.shape[2]
     # At 128 features noncausal Metal saves memory but regresses latency
     # at 4096 tokens. Leave that tradeoff opt-in (see BENCHMARKS.md).
     use_by_default = length >= 2048 if causal else dim == 64 and length >= 4096
@@ -250,12 +263,15 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale):
         or dim not in (64, 128)
         or not batch
         or not heads
+        or not kv_heads
+        or heads % kv_heads
+        or k.shape != (batch, length, kv_heads, dim)
+        or v.shape != k.shape
+        or dout.shape != q.shape
         or not length
         or length % 32
         or length > (2**32 - 1) // dim
-        or any(
-            t.shape != q.shape or t.dtype != q.dtype or t.device != q.device for t in (k, v, dout)
-        )
+        or any(t.dtype != q.dtype or t.device != q.device for t in (k, v, dout))
     ):
         return None
     kernel = _kernel(q.dtype, dim, length)
@@ -267,14 +283,14 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale):
     outputs = [torch.empty_like(t, dtype=torch.float32) for t in inputs[:3]]
     stats = torch.empty((batch, heads, length, 4), device=q.device, dtype=torch.float32)
     # Four SIMD groups per threadgroup, each responsible for eight rows.
-    for kv in (0, 1):
+    for kv, output_heads in enumerate((heads, kv_heads)):
         kernel(
             *inputs,
             *outputs,
             stats,
-            [length, int(causal), kv],
+            [length, int(causal), kv, heads // kv_heads],
             float(softmax_scale if softmax_scale is not None else dim**-0.5),
-            threads=(length // 8 * 32, batch * heads),
+            threads=(length // 8 * 32, batch * output_heads),
             group_size=(128, 1),
         )
     return tuple(x.transpose(1, 2) for x in outputs)

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from checks import check_tensor_budget
-from flash_attn import flash_attn_func, flash_attn_qkvpacked_func
+from flash_attn import flash_attn_func, flash_attn_kvpacked_func, flash_attn_qkvpacked_func
 from flash_attn.cute.testing import attention_ref
 from flash_attn.mps import metal_backward
 
@@ -14,12 +14,21 @@ if not torch.backends.mps.is_available():
 MODE = "FLASH_ATTENTION_MPS_METAL_BACKWARD"
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("packed", [True, False])
-@pytest.mark.parametrize("dim,length", [(64, 96), (128, 96), (128, 128), (125, 128)])
-def test_public_backward(monkeypatch, dtype, causal, packed, dim, length):
-    """Cover both tile widths and FA2 padding an odd head size to 128."""
+def _check_public_grads(inputs, g, actual, causal):
+    dtype = g.dtype
+
+    def oracle(upcast):
+        leaves = [x.detach().requires_grad_() for x in inputs]
+        out, _ = attention_ref(*leaves, causal=causal, upcast=upcast, reorder_ops=not upcast)
+        return torch.autograd.grad(out, leaves, g)
+
+    for name, grad, ref, pt in zip(("dq", "dk", "dv"), actual, oracle(True), oracle(False)):
+        check_tensor_budget(name, grad, ref, pt, dtype)
+
+
+@pytest.fixture
+def require_metal(monkeypatch):
+    """Fail if a public API test silently takes the PyTorch fallback."""
     if not hasattr(torch.mps, "compile_shader"):
         pytest.skip("torch.mps.compile_shader unavailable")
     monkeypatch.setenv(MODE, "1")
@@ -32,14 +41,19 @@ def test_public_backward(monkeypatch, dtype, causal, packed, dim, length):
         return grads
 
     monkeypatch.setattr(metal_backward, "dense_backward", record)
+    yield
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("dim,length", [(64, 96), (128, 96), (128, 128), (125, 128)])
+def test_public_backward(require_metal, dtype, causal, packed, dim, length):
+    """Cover both tile widths and FA2 padding an odd head size to 128."""
     torch.manual_seed(19)
     qkv = torch.randn(2, length, 3, 3, dim).to(dtype)
     g = torch.randn_like(qkv[:, :, 0])
-
-    def oracle(upcast):
-        leaves = [x.detach().requires_grad_() for x in qkv.unbind(2)]
-        out, _ = attention_ref(*leaves, causal=causal, upcast=upcast, reorder_ops=not upcast)
-        return torch.autograd.grad(out, leaves, g)
 
     if packed:
         inputs = qkv.to("mps").requires_grad_()
@@ -49,9 +63,39 @@ def test_public_backward(monkeypatch, dtype, causal, packed, dim, length):
         inputs = [x.contiguous().to("mps").requires_grad_() for x in qkv.unbind(2)]
         out = flash_attn_func(*inputs, causal=causal)
         actual = torch.autograd.grad(out, inputs, g.to("mps"))
-    assert calls == [True]
-    for name, grad, ref, pt in zip(("dq", "dk", "dv"), actual, oracle(True), oracle(False)):
-        check_tensor_budget(name, grad, ref, pt, dtype)
+    _check_public_grads(qkv.unbind(2), g, actual, causal)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize(
+    "dim,length,q_heads,kv_heads",
+    [
+        (64, 96, 6, 2),
+        (128, 128, 8, 2),
+        (128, 96, 4, 1),
+        (64, 128, 8, 1),
+    ],
+)
+def test_grouped_backward(require_metal, dtype, causal, packed, dim, length, q_heads, kv_heads):
+    """Check per-query dQ and the sum of each group's dK and dV across two batches."""
+    torch.manual_seed(37)
+    q = torch.randn(2, length, q_heads, dim).to(dtype)
+    kv = torch.randn(2, length, 2, kv_heads, dim).to(dtype)
+    g = torch.randn_like(q)
+
+    qm = q.to("mps").requires_grad_()
+    if packed:
+        kvm = kv.to("mps").requires_grad_()
+        out = flash_attn_kvpacked_func(qm, kvm, causal=causal)
+        dq, dkv = torch.autograd.grad(out, (qm, kvm), g.to("mps"))
+        actual = (dq, *dkv.unbind(2))
+    else:
+        inputs = (qm, *(x.contiguous().to("mps").requires_grad_() for x in kv.unbind(2)))
+        out = flash_attn_func(*inputs, causal=causal)
+        actual = torch.autograd.grad(out, inputs, g.to("mps"))
+    _check_public_grads((q, *kv.unbind(2)), g, actual, causal)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -84,14 +128,38 @@ def test_long_backward(monkeypatch, dtype, scale, causal, dim):
         torch.testing.assert_close(actual.cpu(), expected, atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.parametrize("dim,dtype", [(64, torch.float16), (128, torch.bfloat16)])
+def test_grouped_default(monkeypatch, dim, dtype):
+    """Real dispatch threshold and custom scale, with explicitly repeated KV on CPU."""
+    if not hasattr(torch.mps, "compile_shader"):
+        pytest.skip("torch.mps.compile_shader unavailable")
+    monkeypatch.delenv(MODE, raising=False)
+    torch.manual_seed(51)
+    q, k, v, g = [torch.randn(1, 2048, h, dim).to(dtype) for h in (8, 2, 2, 8)]
+    leaves = [x.float().requires_grad_() for x in (q, k, v)]
+    out = torch.nn.functional.scaled_dot_product_attention(
+        leaves[0].transpose(1, 2),
+        *(x.transpose(1, 2).repeat_interleave(4, dim=1) for x in leaves[1:]),
+        is_causal=True,
+        scale=0.125,
+    ).transpose(1, 2)
+    ref = torch.autograd.grad(out, leaves, g.float())
+    result = metal_backward.dense_backward(
+        *(x.to("mps") for x in (g, q, k, v)), causal=True, softmax_scale=0.125
+    )
+    assert result is not None
+    for grad, expected in zip(result, ref):
+        torch.testing.assert_close(grad.cpu(), expected, atol=3e-5, rtol=3e-5)
+
+
 def test_fallback(monkeypatch):
     def should_not_compile(*args):
         pytest.fail("ineligible shape reached the Metal compiler")
 
     monkeypatch.setattr(metal_backward, "_kernel", should_not_compile)
 
-    def check(length, dim=64, dtype=torch.float16, kv_heads=2, kv_length=None):
-        q = torch.empty(1, length, 2, dim, dtype=dtype, device="mps")
+    def check(length, dim=64, dtype=torch.float16, kv_heads=2, kv_length=None, q_heads=2):
+        q = torch.empty(1, length, q_heads, dim, dtype=dtype, device="mps")
         k = torch.empty(1, kv_length or length, kv_heads, dim, dtype=dtype, device="mps")
         assert metal_backward.dense_backward(q, q, k, k, causal=False, softmax_scale=None) is None
 
@@ -106,7 +174,9 @@ def test_fallback(monkeypatch):
     check(128, dim=96)
     check(144, dim=128)
     check(128, dtype=torch.float32)
-    check(128, kv_heads=1)
+    check(128, kv_heads=3)
+    check(128, q_heads=6, kv_heads=4)
+    check(128, kv_heads=0)
     check(128, kv_length=256)
 
 

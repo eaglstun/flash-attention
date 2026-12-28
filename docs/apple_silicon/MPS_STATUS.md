@@ -99,10 +99,17 @@ appears anywhere, forward or backward. Pinned by
 ## Fused Metal backward
 
 The FA2 [Metal backward](../../flash_attn/mps/metal_backward.py) supports dense
-fp16 and bf16 multi-head attention. Q, K, V and the output gradient must have
-equal shapes and the sequence length must be a multiple of 32. Local windows,
-ALiBi, softcap, grouped heads, variable lengths and FA4 use their existing
-implementations.
+fp16 and bf16 multi-head, grouped-query (GQA) and multi-query (MQA) attention.
+Q and the output gradient must match. K and V must match Q except for the
+number of heads, which must divide the query head count. The sequence length
+must be a multiple of 32. Local windows, ALiBi, softcap, variable lengths and
+FA4 use their existing implementations.
+
+For example, with eight query heads and two KV heads, query heads 0–3 share the
+first KV head and query heads 4–7 share the second. The dQ pass reads each group's
+K and V directly. The dK/dV pass sums each group's contributions in fp32
+before writing one pair of gradients per KV head. This avoids expanding the
+KV tensors or storing per-query-head copies of their gradients.
 
 | Padded head dimension | Causal default | Noncausal default |
 |---|---|---|
@@ -110,9 +117,10 @@ implementations.
 | 128 | From 2,048 tokens | Opt in with `FLASH_ATTENTION_MPS_METAL_BACKWARD=1` |
 
 Set `FLASH_ATTENTION_MPS_METAL_BACKWARD=0` to disable this path or `=1` to
-try it on any eligible shape, including shorter sequences. For noncausal
-attention at head dimension 128, Metal used much less temporary memory
-but took longer at 4,096 tokens in [both benchmark runs](BENCHMARKS.md#head-dimension-128).
+try it on any eligible shape, including shorter sequences. At head dimension 128, noncausal
+Metal backward used less temporary memory but took longer at 4,096 tokens
+in both [MHA](BENCHMARKS.md#head-dimension-128) and
+[GQA](BENCHMARKS.md#grouped-query-attention) benchmarks.
 
 PyTorch compiles and caches the embedded Metal source for each combination
 of dtype, head dimension and tile size. The backend checks the device's
