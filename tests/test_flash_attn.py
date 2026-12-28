@@ -1,5 +1,6 @@
 import math
 import itertools
+import os
 
 import pytest
 import torch
@@ -16,15 +17,67 @@ from flash_attn import (
 )
 from flash_attn.bert_padding import pad_input, unpad_input
 from flash_attn.flash_attn_interface import _get_block_size_n, USE_TRITON_ROCM
-from flash_attn.layers.rotary import apply_rotary_emb
+
+try:
+    from flash_attn.layers.rotary import apply_rotary_emb
+except ImportError:
+    # flash_attn.layers.rotary needs triton, which does not exist on e.g. Apple
+    # Silicon. Only the rotary-enabled kvcache tests need it; they fail with a
+    # clear error rather than the whole module failing to collect.
+    apply_rotary_emb = None
 
 MAX_HEADDIM_SM8x = 192
 
+# Device to run the tests on. The suite was written for CUDA; DEVICE="mps"
+# runs it against the torch-based Apple Silicon backend
+# (docs/apple_silicon/MPS_STATUS.md). All `device = DEVICE` sites below go
+# through this variable.
+DEVICE = os.getenv("FLASH_ATTN_TEST_DEVICE", "cuda")
 
-is_sm75 = torch.cuda.get_device_capability("cuda") == (7, 5)
-is_sm8x = torch.cuda.get_device_capability("cuda")[0] == 8
-is_sm80 = torch.cuda.get_device_capability("cuda") == (8, 0)
-is_sm90 = torch.cuda.get_device_capability("cuda") == (9, 0)
+if torch.cuda.is_available():
+    is_sm75 = torch.cuda.get_device_capability("cuda") == (7, 5)
+    is_sm8x = torch.cuda.get_device_capability("cuda")[0] == 8
+    is_sm80 = torch.cuda.get_device_capability("cuda") == (8, 0)
+    is_sm90 = torch.cuda.get_device_capability("cuda") == (9, 0)
+else:
+    is_sm75 = is_sm8x = is_sm80 = is_sm90 = False
+
+
+def gpu_memory_under_16gb():
+    """Original suite skipped big seqlens on <=16GB CUDA cards; other devices run them."""
+    return (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
+    )
+
+
+@pytest.fixture(autouse=True)
+def _mps_skip_unsupported(request):
+    """On MPS, features the backend does not support skip with a named reason
+    instead of erroring mid-test: the backend raises NotImplementedError for
+    dropout / paged KV / rotary-in-kvcache, and the tests' own reference code
+    can die even earlier (apply_rotary_emb is None on macOS — no triton).
+    On any other device this fixture is a no-op, so CUDA runs are unchanged.
+    See docs/apple_silicon/MPS_STATUS.md for the feature matrix.
+    """
+    if DEVICE != "mps":
+        return
+    callspec = getattr(request.node, "callspec", None)
+    params = callspec.params if callspec is not None else {}
+    if params.get("dropout_p", 0.0) > 0.0:
+        pytest.skip("MPS backend: dropout is unsupported (CUDA Philox RNG cannot be matched)")
+    if params.get("paged_kv_block_size") is not None:
+        pytest.skip("MPS backend: paged KV cache (block_table) is unsupported")
+    rotary_fraction = params.get("rotary_fraction", 0.0)
+    if rotary_fraction > 0.0:
+        d = params.get("d")
+        # rotary is only actually applied when rotary_dim > 0 (the test's own
+        # formula); when d is unknown, skip conservatively.
+        if d is None or math.floor(int(rotary_fraction * d) / 16) * 16 > 0:
+            pytest.skip(
+                "MPS backend: rotary embedding inside fwd_kvcache is unsupported "
+                "(apply_rotary_emb needs triton, which does not exist on macOS)"
+            )
 
 
 def attn_bias_from_alibi_slopes(
@@ -376,7 +429,7 @@ def generate_sparsity_mask(seqlen, sparsity=0.3):
     # mask = torch.stack([torch.tensor([1, 1] * repeats, dtype=torch.bool, device='cuda')], dim=-1)
     # mask = torch.stack([torch.tensor([1, 0] * repeats, dtype=torch.bool, device='cuda')], dim=-1)
     nrow, ncol = seqlen // 16, seqlen // 256
-    mask = torch.rand(nrow, ncol, device="cuda") < sparsity
+    mask = torch.rand(nrow, ncol, device=DEVICE) < sparsity
     return mask
 
 
@@ -585,14 +638,14 @@ def get_dropout_fraction(
 @pytest.mark.parametrize("dropout_p", [0.0, 0.17])
 # @pytest.mark.parametrize("dropout_p", [0.0])
 def test_flash_attn_qkvpacked(seqlen, d, dropout_p, causal, local, alibi, deterministic, dtype):
-    if seqlen >= 2048 and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30:
+    if seqlen >= 2048 and gpu_memory_under_16gb():
         pytest.skip()  # Reference implementation OOM
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 4
     nheads = 9
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     qkv = torch.randn(
         batch_size, seqlen, 3, nheads, d, device=device, dtype=dtype, requires_grad=True
     )
@@ -734,14 +787,14 @@ def test_flash_attn_qkvpacked(seqlen, d, dropout_p, causal, local, alibi, determ
 def test_flash_attn_varlen_qkvpacked(
     seqlen, d, dropout_p, causal, local, alibi, deterministic, dtype
 ):
-    if seqlen >= 2048 and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30:
+    if seqlen >= 2048 and gpu_memory_under_16gb():
         pytest.skip()  # Reference implementation OOM
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 5
     nheads = 6
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     qkv = torch.randn(
         batch_size, seqlen, 3, nheads, d, device=device, dtype=dtype, requires_grad=True
     )
@@ -906,19 +959,19 @@ def test_flash_attn_output(
 ):
     if (
         max(seqlen_q, seqlen_k) >= 2048
-        and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
+        and gpu_memory_under_16gb()
     ):
         pytest.skip()  # Reference implementation OOM
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 4
     nheads = 6 if softcap == 0.0 else 4  # softcap reference impl takes more memory
     nheads_k = nheads if mha_type == "mha" else (1 if mha_type == "mqa" else 2)
     assert nheads % nheads_k == 0
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
     if softcap > 0:
         # Ensure the values of qk are at least within softcap range.
@@ -1175,19 +1228,19 @@ def test_flash_attn_varlen_output(
 ):
     if (
         max(seqlen_q, seqlen_k) >= 2048
-        and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
+        and gpu_memory_under_16gb()
     ):
         pytest.skip()  # Reference implementation OOM
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 4
     nheads = 6 if softcap == 0.0 else 4  # softcap reference impl takes more memory
     nheads_k = nheads if mha_type == "mha" else (1 if mha_type == "mqa" else 2)
     assert nheads % nheads_k == 0
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
     if softcap > 0:
         # Ensure the values of qk are at least within softcap range.
@@ -1483,18 +1536,18 @@ def test_flash_attn_varlen_output(
 def test_flash_attn_causal(seqlen_q, seqlen_k, swap_sq_sk, d, local, dtype):
     if (
         max(seqlen_q, seqlen_k) >= 2048
-        and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
+        and gpu_memory_under_16gb()
     ):
         pytest.skip()  # Reference implementation OOM
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
-    device = "cuda"
+    device = DEVICE
     causal = True
     # set seed
     torch.random.manual_seed(0)
     batch_size = 8
     nheads = 9
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
     k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
     v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
@@ -1596,18 +1649,18 @@ def test_flash_attn_varlen_causal(
 ):
     if (
         max(seqlen_q, seqlen_k) >= 2048
-        and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
+        and gpu_memory_under_16gb()
     ):
         pytest.skip()  # Reference implementation OOM
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
-    device = "cuda"
+    device = DEVICE
     causal = True
     # set seed
     torch.random.manual_seed(0)
     batch_size = 8
     nheads = 9
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
 
     if paged_kv_block_size is None:
@@ -1768,12 +1821,12 @@ def test_flash_attn_splitkv(
 ):
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 1
     nheads = 12
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
     k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
     v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
@@ -1931,7 +1984,7 @@ def test_flash_attn_kvcache(
         pytest.skip()
     if has_leftpad and paged_kv_block_size is not None:
         pytest.skip()
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 2
@@ -1941,7 +1994,7 @@ def test_flash_attn_kvcache(
     rotary_dim = math.floor(int(rotary_fraction * d) / 16) * 16
     nheads_k = nheads if mha_type == "mha" else (1 if mha_type == "mqa" else 3)
     assert nheads % nheads_k == 0
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
     seqlen_new = seqlen_q if seqlen_new_eq_seqlen_q else torch.randint(1, seqlen_q + 1, (1,)).item()
     if new_kv:
@@ -2198,7 +2251,7 @@ def _generate_block_kvcache(seqlen_k, paged_kv_block_size, batch_size, nheads_k,
 @pytest.mark.parametrize("dropout_p", [0.0, 0.17])
 # @pytest.mark.parametrize("dropout_p", [0.0])
 def test_flash_attn_race_condition(seqlen_q, seqlen_k, d, dropout_p, causal, dtype):
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 60  # Sometimes we need large batch size for the race conditions to trigger
@@ -2249,14 +2302,14 @@ def test_flash_attn_bwd_overflow(seqlen, d, causal, dtype):
     """We previously had a bug where not masking elements beyond seqlen_k caused NaN in dQ,
     in the case where seqlen % 128 != 0.
     """
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 2
     nheads = 5
-    q = torch.randn([batch_size, seqlen, nheads, d], dtype=dtype, device="cuda") * 5
+    q = torch.randn([batch_size, seqlen, nheads, d], dtype=dtype, device=DEVICE) * 5
     k, v = [
-        torch.randn([batch_size, seqlen, nheads, d], dtype=dtype, device="cuda") * 3
+        torch.randn([batch_size, seqlen, nheads, d], dtype=dtype, device=DEVICE) * 3
         for _ in range(2)
     ]
     q.requires_grad_(True)
@@ -2305,18 +2358,18 @@ def test_flash_attn_bwd_transpose(seqlen, d, causal, dtype):
     """We previously had a bug where we were using the wrong strides of dout, which shows up
     when dout is not contiguous.
     """
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 5
     nheads = 2
     q, k, v = [
-        torch.randn([batch_size, seqlen, nheads, d], dtype=dtype, device="cuda", requires_grad=True)
+        torch.randn([batch_size, seqlen, nheads, d], dtype=dtype, device=DEVICE, requires_grad=True)
         for _ in range(3)
     ]
     out = rearrange(flash_attn_func(q, k, v, causal=causal), "b s ... -> s b ...")
     # So g is not contiguous
-    g = torch.randn(seqlen, 2 * batch_size, nheads, d, dtype=dtype, device="cuda")[:, ::2]
+    g = torch.randn(seqlen, 2 * batch_size, nheads, d, dtype=dtype, device=DEVICE)[:, ::2]
     out.backward(g)
     q_pt = q.detach().clone().requires_grad_(True)
     k_pt = k.detach().clone().requires_grad_(True)
@@ -2357,7 +2410,7 @@ def test_flash_attn_bwd_varlen_overflow(d, causal, dtype):
     """We previously had a bug where not masking elements beyond seqlen_k caused NaN in dQ,
     in the case where seqlen % 128 != 0 or varlen.
     """
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     nheads = 5
@@ -2414,17 +2467,17 @@ def test_flash_attn_bwd_varlen_overflow(d, causal, dtype):
 def test_flash_attn_deterministic(seqlen_q, seqlen_k, swap_sq_sk, d, causal, local, dtype):
     if (
         max(seqlen_q, seqlen_k) >= 2048
-        and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
+        and gpu_memory_under_16gb()
     ):
         pytest.skip()  # Reference implementation OOM
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 4
     nheads = 9
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
     k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
     v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
@@ -2472,17 +2525,17 @@ def test_flash_attn_deterministic(seqlen_q, seqlen_k, swap_sq_sk, d, causal, loc
 def test_flash_attn_varlen_deterministic(seqlen_q, seqlen_k, swap_sq_sk, d, causal, local, dtype):
     if (
         max(seqlen_q, seqlen_k) >= 2048
-        and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
+        and gpu_memory_under_16gb()
     ):
         pytest.skip()  # Reference implementation OOM
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
-    device = "cuda"
+    device = DEVICE
     # set seed
     torch.random.manual_seed(0)
     batch_size = 2
     nheads = 9
-    window_size = (-1, -1) if not local else torch.randint(0, seqlen_k, (2,))
+    window_size = (-1, -1) if not local else tuple(torch.randint(0, seqlen_k, (2,)).tolist())  # ints, not tensors: see docs/apple_silicon/MPS_STATUS.md (torch-MPS landmines)
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
     k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
     v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=dtype, requires_grad=True)
@@ -2529,9 +2582,11 @@ def test_flash_attn_varlen_deterministic(seqlen_q, seqlen_k, swap_sq_sk, d, caus
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_flash_attn_varlen_paged_kv_num_splits(dtype):
     """Passing num_splits=0 explicitly should be bitwise identical to not passing it (default)."""
+    if DEVICE == "mps":
+        pytest.skip("MPS backend: paged KV cache (block_table) is unsupported")
     from flash_attn.flash_attn_interface import _flash_attn_varlen_forward
 
-    device = "cuda"
+    device = DEVICE
     num_heads, num_heads_k, head_dim = 4, 2, 64
     page_block_size = 256
     scale = head_dim ** -0.5
@@ -2647,12 +2702,12 @@ def test_flash_attn_kvcache_paged_block_table_bounds(append_knew, paged_kv_block
     assert not out.isnan().any()
 
 
-@pytest.mark.skipif(USE_TRITON_ROCM, reason="the length check is only in the CUDA extension")
+@pytest.mark.skipif(USE_TRITON_ROCM, reason="Triton does not check cache_batch_idx length")
 def test_flash_attn_kvcache_cache_batch_idx_length():
     # Regression test for issue #3097. The split-KV kernel reads cache_batch_idx[b] for every
     # b < batch_size, so mha_fwd_kvcache must reject a cache_batch_idx whose length is not
     # batch_size instead of reading past its end.
-    device = "cuda"
+    device = DEVICE
     dtype = torch.float16
     batch_size, seqlen_k, nheads, d = 4, 256, 2, 64
     q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=dtype)
@@ -2672,6 +2727,7 @@ def test_flash_attn_kvcache_cache_batch_idx_length():
 
 
 @pytest.mark.parametrize("append_knew", [False, True])
+@pytest.mark.skipif(DEVICE == "mps", reason="requires the CUDA backend")
 def test_flash_attn_kvcache_paged_cuda_graph(append_knew):
     torch.manual_seed(0)
     device, dtype = "cuda", torch.float16
@@ -2719,7 +2775,7 @@ def test_flash_attn_kvcache_leftpad_no_seqlens(seqlen_q, seqlen_k, d, leftpad, c
     # Regression test for issue #3075: with cache_leftpad and cache_seqlens=None, seqlen_q and
     # seqlen_k divide the block sizes but seqlen_k - cache_leftpad[b] need not, so the kernel
     # must not take the Is_even_MN path (which skips masking the last key block).
-    device = "cuda"
+    device = DEVICE
     torch.random.manual_seed(0)
     batch_size, nheads = 3, 2
     q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=dtype)
@@ -2744,6 +2800,7 @@ def test_flash_attn_kvcache_leftpad_no_seqlens(seqlen_q, seqlen_k, d, leftpad, c
 
 
 @pytest.mark.parametrize("mode", ["dense", "varlen", "kvcache"])
+@pytest.mark.skipif(DEVICE == "mps", reason="requires the CUDA backend")
 def test_flash_attn_cuda_graph_replay(mode):
     """Capture one call of each entry point in a CUDA graph and replay it with new inputs.
 
@@ -2846,6 +2903,7 @@ def test_flash_attn_cuda_graph_replay(mode):
 
 
 @pytest.mark.skipif(USE_TRITON_ROCM, reason="compat-slot assert is only in the CUDA extension")
+@pytest.mark.skipif(DEVICE == "mps", reason="requires the CUDA backend")
 def test_flash_attn_generator_arg_must_be_none():
     """The optional RNG `generator` slot is retained only for backwards-compat arg
     positioning on all four raw C++ entry points (fwd/varlen_fwd/bwd/varlen_bwd):
@@ -2903,6 +2961,7 @@ def _with_row_stride(x, row_stride):
 
 
 @pytest.mark.parametrize("strided", ["k_cache", "v_cache", "k", "v"])
+@pytest.mark.skipif(DEVICE == "mps", reason="requires the CUDA backend")
 def test_flash_attn_kvcache_large_row_stride(strided):
     # The split-KV kernel steps K/V and the appended K/V back one block of kBlockN rows at a
     # time. The step was truncated to 32 bits, so with a row stride of 2**31 / kBlockN or more
@@ -2950,6 +3009,7 @@ def test_flash_attn_kvcache_large_row_stride(strided):
         (1114112, 2, 44),
     ],
 )
+@pytest.mark.skipif(DEVICE == "mps", reason="requires the CUDA backend")
 def test_flash_attn_kvcache_splitkv_large_accum(seqlen_q, num_splits, free_gib):
     # The split-KV out_accum offsets and the combine kernel's offsets were 32-bit products
     # (#3096). Compare against the unsplit kernel, which writes O directly.
@@ -2969,6 +3029,7 @@ def test_flash_attn_kvcache_splitkv_large_accum(seqlen_q, num_splits, free_gib):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.skipif(DEVICE == "mps", reason="requires the CUDA backend")
 def test_flash_attn_varlen_paged_kv_lse_empty_blocks(d, dtype):
     # With a block_table the varlen forward runs the split-KV kernel and softmax_lse is
     # (nheads, total_q). A query block that attends to no key (causal, seqlen_q > seqlen_k)
@@ -3003,7 +3064,7 @@ def test_flash_attn_varlen_paged_kv_lse_empty_blocks(d, dtype):
 @pytest.mark.parametrize("mha_type", ["mha", "gqa"])
 def test_flash_attn_zero_seqlen_q(mha_type, dtype):
     # Regression test for #3267: seqlen_q == 0 with seqlen_k > 0 must not launch with grid.x == 0.
-    device = "cuda"
+    device = DEVICE
     nheads = 4
     nheads_k = nheads if mha_type == "mha" else 2
     d = 64
@@ -3035,7 +3096,8 @@ def test_flash_attn_zero_seqlen_q(mha_type, dtype):
     v_cache = torch.randn(2, 16, nheads_k, d, device=device, dtype=dtype)
     out_kv = flash_attn_with_kvcache(q_kv, k_cache, v_cache)
     assert out_kv.shape == (2, 0, nheads, d)
-    torch.cuda.synchronize()
+    if device == "cuda":
+        torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -3044,7 +3106,7 @@ def test_flash_attn_zero_seqlen_q(mha_type, dtype):
 def test_flash_attn_zero_seqlen_k(deterministic, mha_type, dtype):
     # Regression test for #3278: seqlen_k == 0 with seqlen_q > 0 must not launch bwd with grid.x == 0
     # and must zero dq rather than returning uninitialized memory.
-    device = "cuda"
+    device = DEVICE
     nheads = 4
     nheads_k = nheads if mha_type == "mha" else 2
     d = 64
@@ -3088,4 +3150,5 @@ def test_flash_attn_zero_seqlen_k(deterministic, mha_type, dtype):
     )
     assert torch.equal(out_kv, torch.zeros_like(q_kv))
     assert torch.isinf(lse_kv).all()
-    torch.cuda.synchronize()
+    if device == "cuda":
+        torch.cuda.synchronize()

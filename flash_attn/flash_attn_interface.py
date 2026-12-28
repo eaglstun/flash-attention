@@ -1,27 +1,71 @@
 # Copyright (c) 2023, Tri Dao.
 
-from typing import Optional, Sequence, Tuple, Union
+from typing import Optional, Tuple, Union
 
 import torch
-import torch.nn as nn
 import os
 import warnings
 
 # isort: off
-# We need to import the CUDA kernels after importing torch
-USE_TRITON_ROCM = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE") == "TRUE"
-if not USE_TRITON_ROCM and getattr(torch.version, 'hip', None) is not None:
+# We need to import the CUDA kernels after importing torch.
+# Backend selection chain: ROCm/Triton -> CUDA (flash_attn_2_cuda) -> MPS -> clear error.
+# FLASH_ATTENTION_BACKEND={cuda,mps,triton} forces a specific backend and skips auto-detection.
+_BACKEND_OVERRIDE = os.getenv("FLASH_ATTENTION_BACKEND", "").strip().lower() or None
+if _BACKEND_OVERRIDE not in (None, "cuda", "mps", "triton"):
+    raise ValueError(
+        f"FLASH_ATTENTION_BACKEND={_BACKEND_OVERRIDE!r} is not valid; "
+        "expected one of 'cuda', 'mps', 'triton'"
+    )
+
+USE_TRITON_ROCM = (
+    os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE") == "TRUE"
+    or _BACKEND_OVERRIDE == "triton"
+)
+if not USE_TRITON_ROCM and _BACKEND_OVERRIDE is None and getattr(torch.version, 'hip', None) is not None:
     try:
         import flash_attn_2_cuda
     except ImportError:
         warnings.warn("flash_attn_2_cuda (which has ROCm/HIP kernels) not found, falling back to Triton implementation")
         USE_TRITON_ROCM = True
 
+_USE_MPS_BACKEND = False
 if USE_TRITON_ROCM:
     from aiter.ops.triton._triton_kernels.flash_attn_triton_amd import flash_attn_2 as flash_attn_gpu
-else:
+elif _BACKEND_OVERRIDE == "cuda":
     import flash_attn_2_cuda as flash_attn_gpu
+elif _BACKEND_OVERRIDE == "mps":
+    import flash_attn.mps.fa2_backend as flash_attn_gpu
+    _USE_MPS_BACKEND = True
+else:
+    try:
+        import flash_attn_2_cuda as flash_attn_gpu
+    except ImportError as e:
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            # Apple Silicon: the CUDA extension cannot exist here. Route the five backend
+            # entry points (fwd / bwd / varlen_fwd / varlen_bwd / fwd_kvcache) to the MPS
+            # backend instead. See docs/apple_silicon/PORT_PLAN.md.
+            import flash_attn.mps.fa2_backend as flash_attn_gpu
+            _USE_MPS_BACKEND = True
+        else:
+            raise ImportError(
+                "flash_attn: could not import the CUDA extension 'flash_attn_2_cuda', and no "
+                "alternative backend is available on this machine "
+                "(torch.backends.mps.is_available() is False). On NVIDIA GPUs, install a "
+                "flash-attn build matching your torch/CUDA versions. Set "
+                "FLASH_ATTENTION_BACKEND={cuda,mps,triton} to force a specific backend."
+            ) from e
 
+# The torch custom ops below are registered per device type. Register them for MPS when
+# the MPS backend is selected so the torch dispatcher routes MPS tensors to this
+# implementation (instead of failing with a dispatcher error before reaching the backend).
+#
+# NOTE (MPS): the _wrapped_* aliases below bypass torch.ops.* on MPS and call the raw
+# Python implementations directly. torch.library.custom_op runs its backend impl below
+# the Autograd dispatch key, which silently disables autograd graph construction inside
+# the impl — and the MPS bwd/varlen_bwd are implemented as recompute +
+# torch.autograd.grad, which needs a live autograd. (Cost: no torch.compile capture of
+# these ops on MPS; eager semantics are identical.)
+_custom_op_device_types = "mps" if _USE_MPS_BACKEND else "cuda"
 # isort: on
 
 def maybe_contiguous(x):
@@ -81,7 +125,21 @@ else:
     _torch_register_fake_wrapper = noop_register_fake_wrapper
 
 
-@_torch_custom_op_wrapper("flash_attn::_flash_attn_forward", mutates_args=(), device_types="cuda")
+def _need_lse_kwargs(q: torch.Tensor, is_grad: bool, return_softmax: bool) -> dict:
+    """Only public callers requesting probabilities can observe the MPS LSE.
+
+    Both MPS backward adapters recompute the normalizer. They accept the
+    empty placeholder even during training. Use the public flag here since
+    callers receive LSE even when zero dropout disables the backend mask.
+    Direct backend calls still default to a real LSE. CUDA keeps its schema.
+    """
+    if not _USE_MPS_BACKEND:
+        return {}
+    # Requesting LSE also selects the chunked fp32 training forward. Keep
+    # its stricter rounding behavior even if the user discards the LSE.
+    return {"need_lse": return_softmax or (is_grad and q.dtype == torch.float32)}
+
+
 def _flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -93,8 +151,13 @@ def _flash_attn_forward(
     window_size_right: int,
     softcap: float,
     alibi_slopes: Optional[torch.Tensor],
-    return_softmax: bool
+    return_softmax: bool,
+    *,
+    need_lse: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # need_lse is a keyword-only, MPS-only perf hint (default True: direct
+    # callers always get a real softmax_lse). It is deliberately NOT part of
+    # the torch.ops custom-op schema — see _flash_attn_forward_op_impl.
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     out, softmax_lse, S_dmask, rng_state = flash_attn_gpu.fwd(
         q,
@@ -110,8 +173,35 @@ def _flash_attn_forward(
         softcap,
         return_softmax,
         None,  # unused generator slot, kept for backwards-compat arg positioning
+        **({"need_lse": need_lse} if _USE_MPS_BACKEND else {}),
     )
     return out, softmax_lse, S_dmask, rng_state
+
+
+def _flash_attn_forward_op_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dropout_p: float,
+    softmax_scale: float,
+    causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    softcap: float,
+    alibi_slopes: Optional[torch.Tensor],
+    return_softmax: bool
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Custom-op registration shim: keeps the torch.ops schema identical to
+    the pre-``need_lse`` op (no CUDA-visible signature change)."""
+    return _flash_attn_forward(
+        q, k, v, dropout_p, softmax_scale, causal,
+        window_size_left, window_size_right, softcap, alibi_slopes, return_softmax,
+    )
+
+
+_flash_attn_forward_op = _torch_custom_op_wrapper(
+    "flash_attn::_flash_attn_forward", mutates_args=(), device_types=_custom_op_device_types
+)(_flash_attn_forward_op_impl)
 
 
 @_torch_register_fake_wrapper("flash_attn::_flash_attn_forward")
@@ -144,13 +234,12 @@ def _flash_attn_forward_fake(
     return out, softmax_lse, p, rng_state
 
 
-if torch.__version__ >= "2.4.0":
+if torch.__version__ >= "2.4.0" and not _USE_MPS_BACKEND:
     _wrapped_flash_attn_forward = torch.ops.flash_attn._flash_attn_forward
 else:
     _wrapped_flash_attn_forward = _flash_attn_forward
 
 
-@_torch_custom_op_wrapper("flash_attn::_flash_attn_varlen_forward", mutates_args=(), device_types="cuda")
 def _flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -172,7 +261,10 @@ def _flash_attn_varlen_forward(
     seqused_k: Optional[torch.Tensor] = None,
     zero_tensors: bool = False,
     num_splits: int = 0,
+    *,
+    need_lse: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # need_lse: keyword-only, MPS-only perf hint — see _flash_attn_forward.
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     out, softmax_lse, S_dmask, rng_state = flash_attn_gpu.varlen_fwd(
         q,
@@ -197,10 +289,48 @@ def _flash_attn_varlen_forward(
         return_softmax,
         None,  # unused generator slot, kept for backwards-compat arg positioning
         num_splits,
+        **({"need_lse": need_lse} if _USE_MPS_BACKEND else {}),
     )
     # if out.isnan().any() or softmax_lse.isnan().any():
     #     breakpoint()
     return out, softmax_lse, S_dmask, rng_state
+
+
+def _flash_attn_varlen_forward_op_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float,
+    softmax_scale: float,
+    causal: bool,
+    window_size_left: int = -1,
+    window_size_right: int = -1,
+    softcap: float = 0.0,
+    alibi_slopes: Optional[torch.Tensor] = None,
+    return_softmax: bool = False,
+    block_table: Optional[torch.Tensor] = None,
+    leftpad_k: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    zero_tensors: bool = False,
+    num_splits: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Custom-op registration shim: keeps the torch.ops schema identical to
+    the pre-``need_lse`` op (no CUDA-visible signature change)."""
+    return _flash_attn_varlen_forward(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        dropout_p, softmax_scale, causal, window_size_left, window_size_right,
+        softcap, alibi_slopes, return_softmax, block_table, leftpad_k,
+        seqused_k, zero_tensors, num_splits,
+    )
+
+
+_flash_attn_varlen_forward_op = _torch_custom_op_wrapper(
+    "flash_attn::_flash_attn_varlen_forward", mutates_args=(), device_types=_custom_op_device_types
+)(_flash_attn_varlen_forward_op_impl)
 
 
 @_torch_register_fake_wrapper("flash_attn::_flash_attn_varlen_forward")
@@ -243,13 +373,12 @@ def _flash_attn_varlen_forward_fake(
     return out, softmax_lse, p, rng_state
 
 
-if torch.__version__ >= "2.4.0":
+if torch.__version__ >= "2.4.0" and not _USE_MPS_BACKEND:
     _wrapped_flash_attn_varlen_forward = torch.ops.flash_attn._flash_attn_varlen_forward
 else:
     _wrapped_flash_attn_varlen_forward = _flash_attn_varlen_forward
 
 
-@_torch_custom_op_wrapper("flash_attn::_flash_attn_backward", mutates_args=("dq", "dk", "dv"), device_types="cuda")
 def _flash_attn_backward(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -301,6 +430,13 @@ def _flash_attn_backward(
     return softmax_d
 
 
+_flash_attn_backward_op = _torch_custom_op_wrapper(
+    "flash_attn::_flash_attn_backward",
+    mutates_args=("dq", "dk", "dv"),
+    device_types=_custom_op_device_types,
+)(_flash_attn_backward)
+
+
 @_torch_register_fake_wrapper("flash_attn::_flash_attn_backward")
 def _flash_attn_backward_fake(
     dout: torch.Tensor,
@@ -338,13 +474,12 @@ def _flash_attn_backward_fake(
     return softmax_d
 
 
-if torch.__version__ >= "2.4.0":
+if torch.__version__ >= "2.4.0" and not _USE_MPS_BACKEND:
     _wrapped_flash_attn_backward = torch.ops.flash_attn._flash_attn_backward
 else:
     _wrapped_flash_attn_backward = _flash_attn_backward
 
 
-@_torch_custom_op_wrapper("flash_attn::_flash_attn_varlen_backward", mutates_args=("dq", "dk", "dv"), device_types="cuda")
 def _flash_attn_varlen_backward(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -408,6 +543,13 @@ def _flash_attn_varlen_backward(
     return softmax_d
 
 
+_flash_attn_varlen_backward_op = _torch_custom_op_wrapper(
+    "flash_attn::_flash_attn_varlen_backward",
+    mutates_args=("dq", "dk", "dv"),
+    device_types=_custom_op_device_types,
+)(_flash_attn_varlen_backward)
+
+
 @_torch_register_fake_wrapper("flash_attn::_flash_attn_varlen_backward")
 def _flash_attn_varlen_backward_fake(
     dout: torch.Tensor,
@@ -452,7 +594,7 @@ def _flash_attn_varlen_backward_fake(
     return softmax_d
 
 
-if torch.__version__ >= "2.4.0":
+if torch.__version__ >= "2.4.0" and not _USE_MPS_BACKEND:
     _wrapped_flash_attn_varlen_backward = torch.ops.flash_attn._flash_attn_varlen_backward
 else:
     _wrapped_flash_attn_varlen_backward = _flash_attn_varlen_backward
@@ -494,6 +636,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
@@ -583,6 +726,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
             block_table=None,
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, cu_seqlens, rng_state)
@@ -673,6 +817,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
@@ -769,6 +914,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
             block_table=None,
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(
@@ -864,6 +1010,7 @@ class FlashAttnFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
@@ -960,6 +1107,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
             block_table=block_table,
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(
@@ -1625,5 +1773,6 @@ def flash_attn_with_kvcache(
         softcap,
         rotary_interleaved,
         num_splits,
+        **_need_lse_kwargs(q, False, return_softmax_lse),
     )
     return (out, softmax_lse) if return_softmax_lse else out

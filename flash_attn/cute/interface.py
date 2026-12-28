@@ -12,13 +12,6 @@ from typing import Callable, Literal, NamedTuple, Optional, Tuple
 
 import torch
 
-
-
-import cutlass
-import cutlass.cute as cute
-from cutlass import Int32, Float32
-from quack.compile_utils import make_fake_tensor as fake_tensor
-from flash_attn.cute.cache_utils import get_jit_cache
 from flash_attn.cute.testing import is_fake_mode
 from flash_attn.cute.config import (
     BwdConfig,
@@ -44,64 +37,83 @@ from flash_attn.cute.config import (
 )
 
 
-if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
-    from flash_attn.cute import cute_dsl_ptxas  # noqa: F401
+# MPS uses the host-side API without the CUDA kernel stack. Only tolerate a
+# missing cutlass package. Broken CUDA installations should surface their errors.
+try:
+    import cutlass
+except ModuleNotFoundError as exc:
+    if exc.name != "cutlass":
+        raise
+    CUTLASS_AVAILABLE = False
+    BlockSparseTensorsTorch = SchedulerMetadataTensorsTorch = type(None)
 
-    # Patch to dump ptx and then use system ptxas to compile to cubin
-    cute_dsl_ptxas.patch()
+    def get_jit_cache(name):
+        return {}
+else:
+    CUTLASS_AVAILABLE = True
+    import cutlass.cute as cute
+    from cutlass import Int32, Float32
+    from quack.compile_utils import make_fake_tensor as fake_tensor
+    from flash_attn.cute.cache_utils import get_jit_cache
 
+    if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
+        from flash_attn.cute import cute_dsl_ptxas  # noqa: F401
 
-from flash_attn.cute import utils
-from flash_attn.cute import fa_logging
-from flash_attn.cute.cute_dsl_utils import (
-    get_aux_tensor_metadata,
-    get_broadcast_dims,
-    get_num_sms_for_selection,
-    maybe_contiguous,
-    to_cute_aux_tensor,
-    to_cute_tensor,
-    validate_output_layout,
-)
-from flash_attn.cute.flash_fwd import FlashAttentionForwardSm80
-from flash_attn.cute.flash_fwd_sm90 import FlashAttentionForwardSm90
-from flash_attn.cute.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
-from flash_attn.cute.flash_fwd_sm120 import FlashAttentionForwardSm120
-from flash_attn.cute.flash_fwd_hd512_sm120 import (
-    FlashAttentionDecodeHd512Sm120,
-    FlashAttentionForwardHd512Sm120,
-)
-from flash_attn.cute.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
-from flash_attn.cute.flash_bwd import FlashAttentionBackwardSm80
-from flash_attn.cute.flash_bwd_sm90 import FlashAttentionBackwardSm90
-from flash_attn.cute.flash_bwd_sm100 import FlashAttentionBackwardSm100
-from flash_attn.cute.flash_bwd_sm120 import FlashAttentionBackwardSm120
-from flash_attn.cute.flash_bwd_postprocess import (
-    FlashAttentionBackwardPostprocess,
-    LearnableSinkBwdTensors,
-    DSinkReduceKernel,
-)
-from flash_attn.cute.flash_fwd_combine import FlashAttentionForwardCombine
-from flash_attn.cute.flash_fwd_mla_sm100 import FlashAttentionMLAForwardSm100
-from flash_attn.cute.prepare_scheduler import FlashPrepareScheduler, SchedulerMetadataTensorsTorch
-from flash_attn.cute.tile_scheduler import DynamicPersistentVarlenScheduler
-from flash_attn.cute.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
-from flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1CtaSm100
-from flash_attn.cute.flash_fwd_mla_1cta_kb64_sm100 import FlashAttentionMLAForward1CtaKb64Sm100
-from flash_attn.cute.flash_fwd_hd512_sm100 import FlashAttentionForwardHd512Sm100
-from flash_attn.cute.flash_bwd_mla_sm100 import FlashAttentionSparseMLABackwardSm100
-from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100 import dQdQvGemmKernel
-from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100_h64 import dQdQvGemmKernelH64
-from flash_attn.cute.flash_bwd_mla_dk_sm100 import dKGemmKernel
+        # Patch to dump ptx and then use system ptxas to compile to cubin
+        cute_dsl_ptxas.patch()
 
 
-from flash_attn.cute.utils import AuxData
-from flash_attn.cute.block_sparsity import (
-    BlockSparseTensorsTorch,
-    get_sparse_q_block_size,
-    to_cute_block_sparse_tensors,
-    normalize_block_sparse_config,
-    normalize_block_sparse_config_bwd,
-)
+    from flash_attn.cute import utils
+    from flash_attn.cute import fa_logging
+    from flash_attn.cute.cute_dsl_utils import (
+        get_aux_tensor_metadata,
+        get_broadcast_dims,
+        get_num_sms_for_selection,
+        maybe_contiguous,
+        to_cute_aux_tensor,
+        to_cute_tensor,
+        validate_output_layout,
+    )
+    from flash_attn.cute.flash_fwd import FlashAttentionForwardSm80
+    from flash_attn.cute.flash_fwd_sm90 import FlashAttentionForwardSm90
+    from flash_attn.cute.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
+    from flash_attn.cute.flash_fwd_sm120 import FlashAttentionForwardSm120
+    from flash_attn.cute.flash_fwd_hd512_sm120 import (
+        FlashAttentionDecodeHd512Sm120,
+        FlashAttentionForwardHd512Sm120,
+    )
+    from flash_attn.cute.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
+    from flash_attn.cute.flash_bwd import FlashAttentionBackwardSm80
+    from flash_attn.cute.flash_bwd_sm90 import FlashAttentionBackwardSm90
+    from flash_attn.cute.flash_bwd_sm100 import FlashAttentionBackwardSm100
+    from flash_attn.cute.flash_bwd_sm120 import FlashAttentionBackwardSm120
+    from flash_attn.cute.flash_bwd_postprocess import (
+        FlashAttentionBackwardPostprocess,
+        LearnableSinkBwdTensors,
+        DSinkReduceKernel,
+    )
+    from flash_attn.cute.flash_fwd_combine import FlashAttentionForwardCombine
+    from flash_attn.cute.flash_fwd_mla_sm100 import FlashAttentionMLAForwardSm100
+    from flash_attn.cute.prepare_scheduler import FlashPrepareScheduler, SchedulerMetadataTensorsTorch
+    from flash_attn.cute.tile_scheduler import DynamicPersistentVarlenScheduler
+    from flash_attn.cute.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
+    from flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1CtaSm100
+    from flash_attn.cute.flash_fwd_mla_1cta_kb64_sm100 import FlashAttentionMLAForward1CtaKb64Sm100
+    from flash_attn.cute.flash_fwd_hd512_sm100 import FlashAttentionForwardHd512Sm100
+    from flash_attn.cute.flash_bwd_mla_sm100 import FlashAttentionSparseMLABackwardSm100
+    from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100 import dQdQvGemmKernel
+    from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100_h64 import dQdQvGemmKernelH64
+    from flash_attn.cute.flash_bwd_mla_dk_sm100 import dKGemmKernel
+
+
+    from flash_attn.cute.utils import AuxData
+    from flash_attn.cute.block_sparsity import (
+        BlockSparseTensorsTorch,
+        get_sparse_q_block_size,
+        to_cute_block_sparse_tensors,
+        normalize_block_sparse_config,
+        normalize_block_sparse_config_bwd,
+    )
 
 BIN_BATCH_SEARCH_THRESH = 256  # above this batch size SingleTileVarlenScheduler gets a batch-lookup aid
 # Where the cu hint applies, use an O(1) flat-block -> batch lookup instead of the binary search.
@@ -133,6 +145,20 @@ def _get_device_arch():
     arch_override = os.environ.get("FLASH_ATTENTION_ARCH", None)
     if arch_override is not None:
         return _parse_arch_str(arch_override)
+    if not torch.cuda.is_available():
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            raise NotImplementedError(
+                "flash_attn.cute: no CUDA device is available. On Apple Silicon, MPS "
+                "tensors are served by the torch-based backend through flash_attn_func / "
+                "flash_attn_varlen_func (see docs/apple_silicon/MPS_STATUS.md); the CuTe "
+                "kernel paths need a CUDA arch. Set FLASH_ATTENTION_ARCH (e.g. 'sm_90') "
+                "to select a kernel path for CPU-only compilation."
+            )
+        raise RuntimeError(
+            "flash_attn.cute: no CUDA device is available and FLASH_ATTENTION_ARCH is not set. "
+            "Set FLASH_ATTENTION_ARCH (e.g. 'sm_90') to select a kernel path for "
+            "CPU-only compilation."
+        )
     major, minor = torch.cuda.get_device_capability()
     return major * 10 + int(minor)
 
@@ -164,13 +190,25 @@ def _validate_tensor(t, name, expected_shape, expected_dtype, expected_device):
     assert t.device == expected_device, f"{name} device {t.device} != expected {expected_device}"
     assert t.is_cuda, f"{name} must be on CUDA"
 
-torch2cute_dtype_map = {
-    torch.float16: cutlass.Float16,
-    torch.bfloat16: cutlass.BFloat16,
-    torch.float32: cutlass.Float32,
-    torch.float8_e4m3fn: cutlass.Float8E4M3FN,
-    torch.float8_e5m2: cutlass.Float8E5M2,
-}
+if CUTLASS_AVAILABLE:
+    torch2cute_dtype_map = {
+        torch.float16: cutlass.Float16,
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float32: cutlass.Float32,
+        torch.float8_e4m3fn: cutlass.Float8E4M3FN,
+        torch.float8_e5m2: cutlass.Float8E5M2,
+    }
+else:
+    torch2cute_dtype_map = {}
+
+
+def _check_cute_backend_available(tensor: torch.Tensor) -> None:
+    if not CUTLASS_AVAILABLE:
+        raise NotImplementedError(
+            f"flash_attn.cute: device '{tensor.device}' requires the CUDA kernel stack. "
+            "On Apple Silicon, pass MPS tensors."
+        )
+
 
 _LEARNABLE_SINK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -2201,7 +2239,7 @@ def _bwd_preprocess(
     scale_p=None,
     use_padded_offsets=True,
     nheads_major=False,
-    pack_gqa=PackGQA.OFF,
+    pack_gqa=PackGQA.OFF if CUTLASS_AVAILABLE else None,
     qhead_per_kvhead=1,  # only used with pack_gqa
     nheads_kv=1,         # only used with pack_gqa
     softmax_scale=1.0,   # only used with scale_p
@@ -4267,6 +4305,40 @@ def flash_attn_func(
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
+    if v.device.type == "mps":
+        # Apple Silicon: dispatch to the torch-based MPS core (differentiable, so
+        # autograd provides the backward — this branch sits above the
+        # autograd.Function on purpose). Same (out, lse) 2-tuple contract as the
+        # CUDA path; unsupported features raise NotImplementedError.
+        # See docs/apple_silicon/MPS_STATUS.md.
+        from flash_attn.mps.fa4_backend import fa4_mps_flash_attn_func
+
+        return fa4_mps_flash_attn_func(
+            q,
+            k,
+            v,
+            qv=qv,
+            gather_kv_indices=gather_kv_indices,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            softcap=softcap,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            deterministic=deterministic,
+            score_mod=score_mod,
+            score_mod_bwd=score_mod_bwd,
+            mask_mod=mask_mod,
+            aux_tensors=aux_tensors,
+            aux_scalars=aux_scalars,
+            block_sparse_tensors=block_sparse_tensors,
+            block_sparse_tensors_bwd=block_sparse_tensors_bwd,
+            return_lse=return_lse,
+            config=config,
+            scales=scales,
+        )
+    _check_cute_backend_available(v)
     if (
         gather_bwd_token_chunk is not None
         and q.dim() == 4
@@ -4448,6 +4520,45 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
+    if v.device.type == "mps":
+        # Apple Silicon: dispatch to the torch-based MPS core (differentiable, so
+        # autograd provides the backward). Same (out, lse) 2-tuple contract as
+        # the CUDA path. See docs/apple_silicon/MPS_STATUS.md.
+        from flash_attn.mps.fa4_backend import fa4_mps_flash_attn_varlen_func
+
+        return fa4_mps_flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            qv=qv,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            min_seqlen_k=min_seqlen_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            gather_kv_indices=gather_kv_indices,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            softcap=softcap,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            deterministic=deterministic,
+            score_mod=score_mod,
+            score_mod_bwd=score_mod_bwd,
+            mask_mod=mask_mod,
+            block_sparse_tensors=block_sparse_tensors,
+            aux_tensors=aux_tensors,
+            aux_scalars=aux_scalars,
+            return_lse=return_lse,
+            config=config,
+            scales=scales,
+        )
+    _check_cute_backend_available(v)
     return FlashAttnVarlenFunc.apply(
         q,
         k,

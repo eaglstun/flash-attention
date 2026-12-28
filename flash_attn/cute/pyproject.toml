@@ -22,13 +22,14 @@ classifiers = [
 ]
 
 dependencies = [
-    "nvidia-cutlass-dsl>=4.6.2",
+    # CUDA kernels and their runtime dependencies are unused on MPS.
+    "nvidia-cutlass-dsl>=4.6.2; sys_platform == 'linux'",
     "torch",
     "einops",
     "typing_extensions",
-    "apache-tvm-ffi>=0.1.11,<0.2",
-    "torch-c-dlpack-ext",
-    "quack-kernels>=0.5.3",
+    "apache-tvm-ffi>=0.1.11,<0.2; sys_platform == 'linux'",
+    "torch-c-dlpack-ext; sys_platform == 'linux'",
+    "quack-kernels>=0.5.3; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]

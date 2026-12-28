@@ -63,7 +63,10 @@ BASE_WHEEL_URL = (
 # FORCE_BUILD: Force a fresh build locally, instead of attempting to find prebuilt wheels
 # SKIP_CUDA_BUILD: Intended to allow CI to use a simple `python setup.py sdist` run to copy over raw files, without any cuda compilation
 FORCE_BUILD = os.getenv("FLASH_ATTENTION_FORCE_BUILD", "FALSE") == "TRUE"
-SKIP_CUDA_BUILD = os.getenv("FLASH_ATTENTION_SKIP_CUDA_BUILD", "FALSE") == "TRUE"
+# The MPS backend is pure Python. Building a wheel on a Mac with an MPS
+# build of torch does not require CUDA sources or a visible GPU.
+MPS_BUILD = BUILD_TARGET == "auto" and sys.platform == "darwin" and torch.backends.mps.is_built()
+SKIP_CUDA_BUILD = MPS_BUILD or os.getenv("FLASH_ATTENTION_SKIP_CUDA_BUILD", "FALSE") == "TRUE"
 USE_SYSTEM_AITER = os.getenv("FLASH_ATTENTION_USE_SYSTEM_AITER", "FALSE") == "TRUE"
 # For CI, we want the option to build with C++11 ABI since the nvcr images use C++11 ABI
 FORCE_CXX11_ABI = os.getenv("FLASH_ATTENTION_FORCE_CXX11_ABI", "FALSE") == "TRUE"
@@ -311,7 +314,7 @@ if IS_ROCM:
             assert os.path.exists("csrc/composable_kernel/example/ck_tile/01_fmha/generate.py"), (
                 "csrc/composable_kernel is missing, please use source distribution or git clone"
             )
-else:
+elif not MPS_BUILD or "sdist" in sys.argv:
     # CUDA: cutlass submodule
     if os.path.isdir(".git"):
         subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"], check=True)
@@ -739,6 +742,10 @@ class CachedWheelsCommand(_bdist_wheel):
     def run(self):
         if FORCE_BUILD:
             return super().run()
+        if not IS_ROCM and torch.version.cuda is None:
+            # CPU-only / non-CUDA torch (e.g. macOS): there is no prebuilt CUDA wheel to
+            # fetch, and get_wheel_url() would fail parsing torch.version.cuda (None).
+            return super().run()
 
         wheel_url, wheel_filename = get_wheel_url()
         print("Guessing wheel URL: ", wheel_url)
@@ -905,7 +912,7 @@ setup(
     },
     python_requires=">=3.9",
     install_requires=install_requires,
-    setup_requires=[
+    setup_requires=[] if MPS_BUILD else [
         "packaging",
         "psutil",
         "ninja",
