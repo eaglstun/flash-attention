@@ -1,4 +1,4 @@
-"""Tiled FA2 backward for dense, equal-length multi-head attention on MPS.
+"""Tiled FA2 backward for dense self-attention and cross-attention on MPS.
 
 The dQ dispatch streams K/V and accumulates unnormalized softmax weights
 w = exp(score - row_max). With Z = sum(w) and dP = dout @ V.T, it computes
@@ -60,16 +60,19 @@ template<bool KV>
 inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                      device const INPUT_TYPE* c, device const INPUT_TYPE* e,
                      device float* dx, device float* dy, device float4* stats,
-                     uint n, uint valid, bool causal, float scale, uint heads_per_kv,
-                     uint2 group, uint lane, uint2 window) {
+                     uint2 strides, uint2 lengths, bool causal, float scale, uint heads_per_kv,
+                     uint2 group, uint lane, int2 window) {
     const uint base = group.x * 8;
     const uint diagonal = base / B * B;
-    const ulong head = ulong(group.y) * n;
+    // x is Q and y is KV. The output side owns rows, the other side streams.
+    const uint n = KV ? strides.x : strides.y;
+    const uint valid = KV ? lengths.x : lengths.y;
+    const ulong head = ulong(group.y) * (KV ? strides.y : strides.x);
     a += (head + base) * D;
     b += (head + base) * D;
     // Flattening batch and heads preserves contiguous groups. In dQ,
     // group.y indexes Q. In dK/dV it indexes the shared KV head.
-    const ulong q_row = KV ? head * heads_per_kv : head;
+    const ulong q_row = KV ? ulong(group.y) * heads_per_kv * strides.x : head;
     const ulong kv_row = KV ? head : ulong(group.y / heads_per_kv) * n;
     stats += q_row;
     // Each 8x8 fragment spans eight features of the same eight rows.
@@ -86,15 +89,15 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
         aux[t] = Tile(0.0f);
     }
     const uint r = base + row(lane);
-    // For key k, visible queries are [k - right, k + left]. Traverse
-    // the union for the eight rows in this SIMD group, in whole blocks.
-    const uint before = KV ? window.y : window.x;
-    const uint after = KV ? window.x : window.y;
+    // Reverse the signed, bottom-right aligned bounds for the KV pass.
+    // A complete group can lie before the first visible query or key.
+    const int before = KV ? window.y : window.x;
+    const int after = KV ? window.x : window.y;
     uint begin = causal && KV ? diagonal : 0;
     uint end = causal && !KV ? diagonal + B : n;
     if (HAS_WINDOW) {
-        begin = (base - min(base, before)) / B * B;
-        end = min(n, base + 8 + after);
+        begin = uint(max(0, int(base) - before)) / B * B;
+        end = uint(clamp(int(base) + 8 + after, 0, int(n)));
     }
     const uint streams = KV ? heads_per_kv : 1;
     for (uint h = 0; h < streams; ++h) {
@@ -135,8 +138,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                     s = select(s, float2(-INFINITY), uint2(k, k + 1) >= valid);
                 }
                 if (HAS_WINDOW) {
-                    uint2 cols = uint2(k, k + 1);
-                    s = select(s, float2(-INFINITY), (cols + before < r) | (cols > r + after));
+                    int2 cols = int2(k, k + 1);
+                    s = select(s, float2(-INFINITY),
+                               (cols < int(r) - before) | (cols > int(r) + after));
                 } else if (causal && j == diagonal) {
                     uint2 cols = uint2(k, k + 1);
                     s = select(s, float2(-INFINITY), KV ? cols < r : cols > r);
@@ -196,8 +200,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     float inv = 1, delta = 0;
     if (!KV) {
         float2 total = row_sum(sums);
-        // A padded query can have no visible keys in a narrow window.
-        inv = HAS_WINDOW && HAS_TAIL && r >= valid ? 0.0f : 1.0f / total.x;
+        // Fully masked queries (e.g. a causal prefix with Q longer than
+        // KV) have zero probability mass and contribute no gradients.
+        inv = HAS_WINDOW && total.x == 0.0f ? 0.0f : 1.0f / total.x;
         delta = total.y * inv;
         if (col(lane) == 0)
             stats[r] = float4(m, inv, delta, 0);
@@ -207,9 +212,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
         ulong offset = (head + base) * D + t * 8;
         if (KV) simdgroup_store(aux[t], dy + offset, D);
         else pair_of(acc[t]) -= delta * pair_of(aux[t]);
-        // One key or a self-only window gives constant softmax weights.
+        // One key or a zero-radius window gives constant softmax weights.
         // Preserve exact zeros in dQ and dK.
-        if ((HAS_TAIL && valid == 1) || (HAS_WINDOW && before + after == 0))
+        if ((HAS_TAIL && lengths.y == 1) || (HAS_WINDOW && before + after == 0))
             pair_of(acc[t]) = float2(0);
         else pair_of(acc[t]) *= scale * inv;
         simdgroup_store(acc[t], dx + offset, D);
@@ -229,14 +234,16 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
                            uint2 tid [[thread_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
     uint2 group = uint2(tid.x / 32, tid.y);
-    const uint stride = args[0], valid = args[1], heads_per_kv = args[4];
-    const bool causal = args[2];
-    const uint2 window = uint2(args[5], args[6]);
-    if (args[3])
-        backward<true>(k, v, q, dout, dk, dv, stats, stride, valid,
+    const uint2 strides = uint2(args[0], args[1]);
+    const uint2 lengths = uint2(args[2], args[3]);
+    const bool causal = args[4];
+    const uint heads_per_kv = args[6];
+    const int2 window = int2(args[7], args[8]);
+    if (args[5])
+        backward<true>(k, v, q, dout, dk, dv, stats, strides, lengths,
                        causal, scale, heads_per_kv, group, lane, window);
     else
-        backward<false>(q, dout, k, v, dq, dv, stats, stride, valid,
+        backward<false>(q, dout, k, v, dq, dv, stats, strides, lengths,
                         causal, scale, heads_per_kv, group, lane, window);
 }
 """
@@ -247,27 +254,29 @@ def _padded_length(length):
     return (length + 31) // 32 * 32
 
 
-def _window_bounds(length, causal, window_size):
-    """Clamp FA2 radii before converting to unsigned Metal indices."""
-    maximum = length - 1
+def _window_bounds(length, kv_length, causal, window_size):
+    """Clamp radii around i + kv_length - length, using logical lengths."""
 
-    def radius(value):
+    def radius(value, maximum):
         if value is None:
             return maximum
         value = int(value)
         return maximum if value < 0 else min(value, maximum)
 
-    left = radius(window_size[0])
-    right = 0 if causal else radius(window_size[1])
-    # A full left side and zero right side reduce to the existing causal kernel.
-    windowed = left < maximum or 0 < right < maximum
+    # The last query aligns with the last key. The first query can be
+    # before key zero, so an unbounded right side needs length - 1.
+    left = radius(window_size[0], kv_length - 1)
+    right = 0 if causal else radius(window_size[1], length - 1)
+    # Only square causal attention can use the diagonal-only mask.
+    diagonal = length == kv_length and right == 0
+    windowed = left < kv_length - 1 or (right < length - 1 and not diagonal)
     return left, right, windowed
 
 
-def _kernel(dtype, dim, length, windowed=False):
-    padded = _padded_length(length)
-    block_rows = 64 if dim == 128 and padded % 64 == 0 else 32
-    return _compile_kernel(dtype, dim, block_rows, padded != length, windowed)
+def _kernel(dtype, dim, length, kv_length, windowed):
+    pq, pk = _padded_length(length), _padded_length(kv_length)
+    block_rows = 64 if dim == 128 and pq % 64 == 0 and pk % 64 == 0 else 32
+    return _compile_kernel(dtype, dim, block_rows, pq != length or pk != kv_length, windowed)
 
 
 @functools.lru_cache(maxsize=24)
@@ -298,19 +307,32 @@ def _compile_kernel(dtype, dim, block_rows, has_tail, windowed):
     return None
 
 
+def _pack(t, padded):
+    """Give every 8x8 load a full tile in contiguous BHSD storage."""
+    x = t.transpose(1, 2)
+    if padded != x.shape[2]:
+        return torch.nn.functional.pad(x, (0, 0, 0, padded - x.shape[2])).contiguous()
+    x = x.contiguous()
+    return x.clone() if x.storage_offset() else x
+
+
 @torch.no_grad()
 def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, None)):
     """Return fp32 gradients in BSHD order, or None to use the torch path."""
     batch, length, heads, dim = q.shape
-    kv_heads = k.shape[2]
-    padded = _padded_length(length)
-    left, right, windowed = _window_bounds(length, causal, window_size)
-    causal = right == 0
+    kv_length, kv_heads = k.shape[1:3]
+    pq, pk = _padded_length(length), _padded_length(kv_length)
+    left, right, windowed = _window_bounds(length, kv_length, causal, window_size)
+    diagonal_causal = right == 0 and length == kv_length
     # Wide windows use the dense thresholds. Narrow windows skip enough
     # blocks to benefit at shorter lengths (see BENCHMARKS.md).
-    use_by_default = length >= 2048 if causal else dim == 64 and length >= 4096
-    if windowed and left + right + 1 <= length // 2:
-        use_by_default = length >= 1024
+    shorter = min(length, kv_length)
+    if windowed and left + right + 1 <= shorter // 2:
+        use_by_default = shorter >= 1024
+    elif length != kv_length:
+        use_by_default = dim == 64 and shorter >= 2048
+    else:
+        use_by_default = length >= 2048 if diagonal_causal else dim == 64 and length >= 4096
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
     if (
         mode == "0"
@@ -322,39 +344,44 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, N
         or not heads
         or not kv_heads
         or heads % kv_heads
-        or k.shape != (batch, length, kv_heads, dim)
+        or k.shape != (batch, kv_length, kv_heads, dim)
         or v.shape != k.shape
         or dout.shape != q.shape
         or not length
-        or padded > (2**32 - 1) // dim
+        or not kv_length
+        or max(pq, pk) > (2**32 - 1) // dim
         or any(t.dtype != q.dtype or t.device != q.device for t in (k, v, dout))
     ):
         return None
-    kernel = _kernel(q.dtype, dim, length, windowed)
+    kernel = _kernel(q.dtype, dim, length, kv_length, windowed)
     if kernel is None:
         return None
-    # Pack into BHSD with enough storage for every 8x8 load/store.
-    # Only the logical length participates in the softmax.
-    inputs = [t.transpose(1, 2) for t in (q, k, v, dout)]
-    if padded != length:
-        pad = (0, 0, 0, padded - length)
-        inputs = [torch.nn.functional.pad(t, pad).contiguous() for t in inputs]
-    else:
-        inputs = [t.contiguous() for t in inputs]
-        inputs = [t.clone() if t.storage_offset() else t for t in inputs]
+    inputs = [_pack(q, pq), _pack(k, pk), _pack(v, pk), _pack(dout, pq)]
     outputs = [torch.empty_like(t, dtype=torch.float32) for t in inputs[:3]]
-    stats = torch.empty((batch, heads, padded, 4), device=q.device, dtype=torch.float32)
-    # Four SIMD groups per threadgroup, each responsible for eight rows.
-    for kv, output_heads in enumerate((heads, kv_heads)):
+    stats = torch.empty((batch, heads, pq, 4), device=q.device, dtype=torch.float32)
+    # Translate i + shift - left <= j <= i + shift + right into signed
+    # offsets around i. Swapping the offsets gives the transposed mask.
+    shift = kv_length - length
+    for kv, (rows, output_heads) in enumerate(((pq, heads), (pk, kv_heads))):
         kernel(
             *inputs,
             *outputs,
             stats,
-            [padded, length, int(causal), kv, heads // kv_heads, left, right],
+            [
+                pq,
+                pk,
+                length,
+                kv_length,
+                int(diagonal_causal),
+                kv,
+                heads // kv_heads,
+                left - shift,
+                right + shift,
+            ],
             float(softmax_scale if softmax_scale is not None else dim**-0.5),
-            threads=(padded // 8 * 32, batch * output_heads),
+            threads=(rows // 8 * 32, batch * output_heads),
             group_size=(128, 1),
         )
-    if padded != length:
-        outputs = [x[:, :, :length] for x in outputs]
+    if pq != length or pk != kv_length:
+        outputs = [x[:, :, :rows] for x, rows in zip(outputs, (length, kv_length, kv_length))]
     return tuple(x.transpose(1, 2) for x in outputs)

@@ -873,3 +873,43 @@ for order in baseline-first metal-first; do
     done
 done
 ```
+
+### Cross-attention
+
+On an M4 Max with PyTorch 2.16.0, we compared the public FA2 backward
+with and without Metal. Inputs were fp16 with batch size 1, eight query
+heads and two KV heads. Times are medians in milliseconds over seven
+synchronized iterations after three warmups. Ranges cover both execution
+orders. Q and KV are token counts.
+
+| Q | KV | Head dimension | Mask | PyTorch backward | Metal backward |
+|---:|---:|---:|---|---:|---:|
+| 2048 | 4096 | 64 | Causal | 10.77–10.94 | 7.34–7.38 |
+| 2048 | 4096 | 64 | None | 9.96–10.41 | 9.74–9.80 |
+| 4096 | 2048 | 64 | Causal | 4.62–4.81 | 3.31 |
+| 4096 | 2048 | 64 | None | 10.85–11.20 | 9.43–9.48 |
+| 4096 | 2048 | 128 | Causal | 7.80–7.93 | 8.76–8.77 |
+| 4096 | 2048 | 128 | None | 15.68–15.98 | 35.00–35.28 |
+| 4096 | 2049 | 64 | Window (256, 63) | 3.31–3.39 | 1.37–1.41 |
+| 4096 | 2049 | 128 | Window (256, 63) | 5.30–5.37 | 2.88 |
+
+At dimension 64 with 4,096 queries, 2,048 keys and no mask, sampled
+extra backward memory fell from 581–583 MiB to 15 MiB. Sampling can miss
+short-lived allocations. Forward plus backward took 10.73–10.91 ms with
+Metal and 12.31–12.32 ms with PyTorch. For the same lengths at dimension
+128, dense Metal backward was slower. The [dispatch rules](MPS_STATUS.md#fused-metal-backward)
+keep that case opt-in. Narrow windows benefited at both dimensions.
+
+```sh
+for order in baseline-first metal-first; do
+    PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim 64 \
+        --kv-heads 2 --lengths 2048 --kv-length 4096 --compare-metal "$order" --iters 7
+    for dim in 64 128; do
+        PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim "$dim" \
+            --kv-heads 2 --lengths 4096 --kv-length 2048 --compare-metal "$order" --iters 7
+        PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim "$dim" \
+            --kv-heads 2 --lengths 4096 --kv-length 2049 --window-size 256 63 \
+            --compare-metal "$order" --iters 7
+    done
+done
+```
