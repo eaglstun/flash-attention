@@ -98,24 +98,32 @@ appears anywhere, forward or backward. Pinned by
 
 ## Fused Metal backward
 
-FA2 selects `flash_attn/mps/metal_backward.py` for dense fp16 or bf16
-multi-head attention when Q, K, V and the output gradient have equal shapes,
-the padded head dimension is 64 and the sequence length is a multiple of 32.
-The default minimum length is 2,048 tokens for causal attention and 4,096
-for noncausal attention. Local windows, ALiBi, softcap, grouped heads,
-variable lengths and FA4 use their existing implementations.
+The FA2 [Metal backward](../../flash_attn/mps/metal_backward.py) supports dense
+fp16 and bf16 multi-head attention. Q, K, V and the output gradient must have
+equal shapes and the sequence length must be a multiple of 32. Local windows,
+ALiBi, softcap, grouped heads, variable lengths and FA4 use their existing
+implementations.
 
-PyTorch compiles the embedded Metal source on first use per dtype. The
-backend checks the device's SIMD matrix layout once. If the compiler or
-layout is unavailable, FA2 uses its PyTorch fallback. The first dispatch
-computes dQ and three fp32 statistics per query. The second computes dK
-and dV. Both use 8 × 32 tiles, with one writer per gradient element.
-Temporary storage grows linearly with sequence length.
+| Padded head dimension | Causal default | Noncausal default |
+|---|---|---|
+| 64 | From 2,048 tokens | From 4,096 tokens |
+| 128 | From 2,048 tokens | Opt in with `FLASH_ATTENTION_MPS_METAL_BACKWARD=1` |
 
 Set `FLASH_ATTENTION_MPS_METAL_BACKWARD=0` to disable this path or `=1` to
-try it at shorter lengths. All shape and feature checks still apply.
-See the [backward measurements](BENCHMARKS.md#fused-metal-backward)
-for timing variability and sampled memory use.
+try it on any eligible shape, including shorter sequences. For noncausal
+attention at head dimension 128, Metal used much less temporary memory
+but took longer at 4,096 tokens in [both benchmark runs](BENCHMARKS.md#head-dimension-128).
+
+PyTorch compiles and caches the embedded Metal source for each combination
+of dtype, head dimension and tile size. The backend checks the device's
+SIMD matrix layout on first use. If the compiler or layout is unavailable,
+FA2 uses its PyTorch fallback.
+
+The first dispatch computes dQ and three fp32 statistics per query. The
+second computes dK and dV. For 128-wide heads with sequence lengths divisible
+by 64, both passes use 8 × 64 tiles. Other eligible shapes use 8 × 32 tiles.
+Each gradient element has one writer. Temporary storage grows linearly with
+sequence length.
 
 ## Performance caveats, stated plainly
 

@@ -21,8 +21,8 @@ using namespace metal;
 
 using InputTile = simdgroup_matrix<INPUT_TYPE, 8, 8>;
 using Tile = simdgroup_float8x8;
-constant uint D = 64;
-constant uint B = 32;
+constant uint D = HEAD_DIM;
+constant uint B = BLOCK_ROWS;
 
 // Each lane owns two adjacent columns in an 8x8 fragment. Check this
 // layout once on the actual device before relying on it for reductions.
@@ -52,7 +52,7 @@ inline float2 row_sum(float2 x) {
 
 // One SIMD group owns 8 rows of dQ or of (dK, dV). KV evaluates
 // transposed tiles so all three gradients have a single writer.
-// (a,b) stay in registers and (c,e) stream through in 32-row blocks.
+// (a,b) have fixed row indices and (c,e) stream through in blocks of B rows.
 // dQ uses (Q,dout) and (K,V). dK/dV swap the two pairs.
 template<bool KV>
 inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
@@ -67,38 +67,46 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     c += head * D;
     e += head * D;
     stats += head;
-    InputTile x[8], y[8];
-    Tile acc[8], aux[8];
+    // Each 8x8 fragment spans eight features of the same eight rows.
+    constexpr uint tiles = HEAD_DIM / 8;
+    constexpr uint blocks = BLOCK_ROWS / 8;
+    Tile acc[tiles], aux[tiles];
     float m = -INFINITY;
     float2 sums = 0;
     #pragma unroll
-    for (uint t = 0; t < 8; ++t) {
-        simdgroup_load(x[t], a + t * 8, D);
-        simdgroup_load(y[t], b + t * 8, D);
+    for (uint t = 0; t < tiles; ++t) {
         acc[t] = Tile(0.0f);
         aux[t] = Tile(0.0f);
     }
     const uint r = base + row(lane);
     const uint end = causal && !KV ? diagonal + B : n;
     for (uint j = causal && KV ? diagonal : 0; j < end; j += B) {
-        Tile p[4], ds[4];
+        Tile p[blocks], ds[blocks];
         #pragma unroll
-        for (uint l = 0; l < 4; ++l) {
+        for (uint l = 0; l < blocks; ++l) {
             p[l] = Tile(0.0f);
             ds[l] = Tile(0.0f);
+        }
+        // Reuse one pair of fragments across all columns of the score
+        // tile. Keeping two complete 128-wide rows live costs registers.
+        #pragma unroll
+        for (uint t = 0; t < tiles; ++t) {
+            InputTile x, y;
+            simdgroup_load(x, a + t * 8, D);
+            simdgroup_load(y, b + t * 8, D);
             #pragma unroll
-            for (uint t = 0; t < 8; ++t) {
+            for (uint l = 0; l < blocks; ++l) {
                 InputTile kt, vt;
                 const uint offset = (j + l * 8) * D + t * 8;
                 simdgroup_load(kt, c + offset, D, ulong2(0), true);
                 simdgroup_load(vt, e + offset, D, ulong2(0), true);
-                simdgroup_multiply_accumulate(p[l], x[t], kt, p[l]);
-                simdgroup_multiply_accumulate(ds[l], y[t], vt, ds[l]);
+                simdgroup_multiply_accumulate(p[l], x, kt, p[l]);
+                simdgroup_multiply_accumulate(ds[l], y, vt, ds[l]);
             }
         }
         float peak = m;
         #pragma unroll
-        for (uint l = 0; l < 4; ++l) {
+        for (uint l = 0; l < blocks; ++l) {
             uint k = j + l * 8 + col(lane);
             float2 s = pair_of(p[l]) * scale;
             if (causal && j == diagonal) {
@@ -116,13 +124,13 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
             sums *= keep;
             m = peak;
             #pragma unroll
-            for (uint t = 0; t < 8; ++t) {
+            for (uint t = 0; t < tiles; ++t) {
                 pair_of(acc[t]) *= keep;
                 pair_of(aux[t]) *= keep;
             }
         }
         #pragma unroll
-        for (uint l = 0; l < 4; ++l) {
+        for (uint l = 0; l < blocks; ++l) {
             float2 s = pair_of(p[l]);
             float2 dp = pair_of(ds[l]);
             float2 w, dw;
@@ -140,9 +148,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
             pair_of(ds[l]) = dw;
         }
         #pragma unroll
-        for (uint t = 0; t < 8; ++t) {
+        for (uint t = 0; t < tiles; ++t) {
             #pragma unroll
-            for (uint l = 0; l < 4; ++l) {
+            for (uint l = 0; l < blocks; ++l) {
                 InputTile keys, values;
                 uint offset = (j + l * 8) * D + t * 8;
                 simdgroup_load(keys, c + offset, D);
@@ -164,7 +172,7 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
             stats[r] = float4(m, inv, delta, 0);
     }
     #pragma unroll
-    for (uint t = 0; t < 8; ++t) {
+    for (uint t = 0; t < tiles; ++t) {
         ulong offset = (head + base) * D + t * 8;
         if (KV) simdgroup_store(aux[t], dy + offset, D);
         else pair_of(acc[t]) -= delta * pair_of(aux[t]);
@@ -194,14 +202,25 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
 """
 
 
-@functools.lru_cache(maxsize=2)
-def _kernel(dtype):
+def _kernel(dtype, dim, length):
+    # Keep every load in bounds for lengths like 96 without padding the inputs.
+    block_rows = 64 if dim == 128 and length % 64 == 0 else 32
+    return _compile_kernel(dtype, dim, block_rows)
+
+
+@functools.lru_cache(maxsize=6)
+def _compile_kernel(dtype, dim, block_rows):
     if not hasattr(torch.mps, "compile_shader"):
         return None
     try:
-        lib = torch.mps.compile_shader(
-            _SOURCE.replace("INPUT_TYPE", "half" if dtype == torch.float16 else "bfloat")
+        # Specialize both the row stride and fragment counts at compile time.
+        input_type = "half" if dtype == torch.float16 else "bfloat"
+        source = (
+            _SOURCE.replace("INPUT_TYPE", input_type)
+            .replace("HEAD_DIM", str(dim))
+            .replace("BLOCK_ROWS", str(block_rows))
         )
+        lib = torch.mps.compile_shader(source)
         # Resolve both pipelines now. Some devices accept the source but
         # cannot create a pipeline for a particular matrix type.
         kernel = lib.dense_backward
@@ -219,27 +238,27 @@ def _kernel(dtype):
 def dense_backward(dout, q, k, v, *, causal, softmax_scale):
     """Return fp32 gradients in BSHD order, or None to use the torch path."""
     batch, length, heads, dim = q.shape
-    # Noncausal SDPA stays competitive longer. Above these cutoffs the
-    # main advantage is bounded temporary storage (see BENCHMARKS.md).
-    min_length = 2048 if causal else 4096
+    # At 128 features noncausal Metal saves memory but regresses latency
+    # at 4096 tokens. Leave that tradeoff opt-in (see BENCHMARKS.md).
+    use_by_default = length >= 2048 if causal else dim == 64 and length >= 4096
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
     if (
         mode == "0"
-        or (mode != "1" and length < min_length)
+        or (mode != "1" and not use_by_default)
         or q.device.type != "mps"
         or q.dtype not in (torch.float16, torch.bfloat16)
-        or dim != 64
+        or dim not in (64, 128)
         or not batch
         or not heads
         or not length
         or length % 32
-        or length > (2**32 - 1) // 64
+        or length > (2**32 - 1) // dim
         or any(
             t.shape != q.shape or t.dtype != q.dtype or t.device != q.device for t in (k, v, dout)
         )
     ):
         return None
-    kernel = _kernel(q.dtype)
+    kernel = _kernel(q.dtype, dim, length)
     if kernel is None:
         return None
     # Keep packed views and nonzero storage offsets out of the shader ABI.
