@@ -28,7 +28,7 @@ There is exactly **one implementation of the attention math**
 verified against a CPU (and fp64) oracle by ~950 parity tests in
 `tests/mps/`. Since Phase 3b the fp16/bf16 fast paths ride Apple's fused
 SDPA where the semantics are mask-shaped: the forward computes `out` with
-SDPA and the obligatory `lse` with a separate streaming fp32 pass (QK^T but
+SDPA and any requested `lse` with a separate streaming fp32 pass (QK^T but
 never V, softmax-kernel reduction, O(seqlen·block) memory), and the
 Q-chunked recompute backward differentiates SDPA per chunk with masks/bias
 built by the same `_build_score_mask`/`_alibi_bias` used everywhere. The
@@ -73,7 +73,7 @@ appears anywhere, forward or backward. Pinned by
 | ALiBi (`alibi_slopes`, `(h,)` or `(b, h)`)                                                       | ✅     | for causal ALiBi the CUDA kernel uses a row-shifted bias; output and gradients are identical, `lse` differs by a per-row constant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | custom `softmax_scale`                                                                           | ✅     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | head dims: anything ≥ 1 that fits memory                                                         | ✅     | no multiple-of-8 kernel constraint (the interface still pads to 8 before calling; harmless)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| **varlen** (`flash_attn_varlen_func`, `…_qkvpacked`, `…_kvpacked`)                               | 🟡     | **batched (Phase 3a)**: pad-to-max + ONE per-batch-masked core call by default; falls back to the Phase-1 per-sequence loop when padding waste beats launch savings (extreme length skew) or when per-sequence SDPA launches win — measured heuristic in `flash_attn/mps/varlen.py`, sweep in `benchmarks/mps/bench_varlen.py --skew`. `seqused_k` supported. Uniform packed lengths pad by zero-copy reshape (Phase 3b). Since Phase 3c the lse pass only runs when a backward can consume it or the caller asked; inference pays just the masked-SDPA `out`. Still 🟡: training/lse-observable calls pay the streaming fp32 QK^T pass (Phase 3b; was the full fp32 chunked core) |
+| **varlen** (`flash_attn_varlen_func`, `…_qkvpacked`, `…_kvpacked`)                               | 🟡     | **batched (Phase 3a)**: pad-to-max + ONE per-batch-masked core call by default; falls back to the Phase-1 per-sequence loop when padding waste beats launch savings (extreme length skew) or when per-sequence SDPA launches win — measured heuristic in `flash_attn/mps/varlen.py`, sweep in `benchmarks/mps/bench_varlen.py --skew`. `seqused_k` supported. Uniform packed lengths pad by zero-copy reshape (Phase 3b). FA2 fp16/bf16 training skips the separate normalizer pass unless `return_attn_probs=True`. The varlen backward still uses the differentiable packing driver. |
 | `flash_attn_with_kvcache` (append + attend, `cache_seqlens`, `cache_batch_idx`, `cache_leftpad`) | 🟡     | in-place cache append matches CUDA (vectorized `index_put_`); attention is **one batched call** with per-batch `cache_seqlens`/`cache_leftpad` tail/head masking (Phase 3a — was a per-batch Python loop; 7.7x faster at decode shapes; ragged lengths are faster still). No backward (same as CUDA). Phase 3b: masked-SDPA `out` + streaming fp32 lse. Phase 3c: the lse pass is skipped unless `return_softmax_lse=True` (there is no backward here, so nothing else can read it) — decode b=32/cache-4096/hd128 runs at 1.9 ms uniform / 0.9 ms ragged (was 3.7/4.1 ms in 3b, 6.4 in 3a, 52.4 in Phase 2; raw batched-SDPA bound 0.5 ms)                                        |
 | `deterministic`, `num_splits`, `zero_tensors`                                                    | ✅     | accepted and **ignored** — perf/legacy knobs, not semantics. (The math here is deterministic anyway.)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | **dropout (`dropout_p > 0`)**                                                                    | ❌     | raises. FA2's dropout mask comes from the CUDA Philox RNG _inside_ the kernel and is reproduced from `rng_state` in the backward. That RNG cannot be bit-matched on MPS, and a torch-side mask that can't be reproduced exactly in the recompute-based backward would produce **silently wrong gradients** — the exact failure mode this port exists to prevent. Set `dropout_p=0.0`                                                                                                                                                                                                                                                                                               |
@@ -109,19 +109,13 @@ appears anywhere, forward or backward. Pinned by
   softcap, ALiBi-in-forward and learnable_sink change the scores or the
   denominator, not just the mask, so they stay on the chunked
   online-softmax core (memory-bounded fp32 torch ops — correct, slower).
-- **The `lse` obligation is only paid when something can actually read the
-  lse (Phase 3c).** The FA2 interface tells the backend whether anything
-  can ever observe `softmax_lse` (`_need_lse_kwargs` in
-  `flash_attn_interface.py`): it is computed when a backward can run
-  (grad enabled + an input requires grad — the C-extension contract saves
-  it for `bwd`) or when the caller asked (`return_attn_probs=True`, which
-  surfaces `softmax_lse` even with `dropout_p == 0`;
-  `flash_attn_with_kvcache(..., return_softmax_lse=True)`). Otherwise the
-  pass is skipped and the lse slot holds a 0-element placeholder — never
-  garbage numbers; a rogue reader fails on shape, loudly. Direct callers of
-  `_flash_attn_forward` / `_flash_attn_varlen_forward` / the backend ABI
-  (ring-attention-style third-party code consumes `softmax_lse` from
-  those) default to `need_lse=True` and always get the real thing.
+- **FA2 training skips the separate LSE pass for fp16 and bf16.**
+  Dense, packed and variable-length backward recompute the normalizer, so
+  their saved LSE slot can hold an empty tensor. Requesting
+  `return_attn_probs=True` or `return_softmax_lse=True` still computes LSE.
+  Direct calls to `_flash_attn_forward`, `_flash_attn_varlen_forward` and the
+  backend default to `need_lse=True`. Training in fp32 keeps its original
+  forward path for numerical parity.
   Measured (M4 Max, fp16 causal, h8 d64): public FA2 inference under
   `torch.no_grad()` went from **6.7×/5.5× of raw SDPA to 1.15×/1.04×**
   (2k/8k); decode b=32/cache-4096/hd128 from 10.4 ms to **1.8 ms**.
@@ -135,15 +129,13 @@ appears anywhere, forward or backward. Pinned by
   return lse). The residual gap IS the fp32 discipline: scores for lse are
   computed and reduced in fp32, full stop — a "fast" fp16 lse would be a
   silently-wrong lse.
-- **The backward recomputes, now through SDPA.** Memory-flat Q-chunked
-  recompute as always; each fp16/bf16 chunk is recomputed with SDPA on fp32
-  leaves and differentiated (gradients verified against fp64 to the same
-  error as the manual recompute). Dense fp16 training (fwd+bwd with lse) is
-  **2.5-3.3x faster than Phase 3a** and ~3.4-4.7x faster than the Phase-2
-  core. Direct SDPA autograd (no-lse paths) is capped at 2^30 score
-  elements: past that its O(s^2) backward would INT_MAX-crash (16k did,
-  every phase before this one) and the chunked recompute takes over at
-  near-identical speed.
+- **FA2 dense backward** uses chunks of up to 512 queries for fp16/bf16
+  causal and local attention from 1,024 queries onward. It differentiates
+  only the visible K/V slices and accumulates overlapping gradients in fp32.
+  Softcap, ALiBi and inputs above the direct SDPA budget also enter the
+  chunked backward directly, avoiding a redundant full forward. Other dense
+  cases still use one SDPA call under autograd, capped at 2^30 score elements.
+  See [training measurements](BENCHMARKS.md#phase-3d--fa2-training).
 - **fp32 keeps the Phase-1 paths on the lse/backward routes.** fp32's
   parity contract is ulp-referenced to an fp64 oracle and pinned
   cross-device to 4 ulp; Apple's fused kernels are accurate but not

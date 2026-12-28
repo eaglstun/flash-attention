@@ -905,8 +905,8 @@ def _attention_backward_chunked(
         dout_chunk = dout[:, row_start:row_end]
         if use_sdpa:
             # Visible K range for this chunk (same arithmetic as
-            # _lse_forward); slicing the leaf keeps autograd exact — the
-            # returned dk/dv are full-shaped with zeros outside the slice.
+            # _lse_forward). Differentiate the visible slices directly to
+            # avoid padding each chunk's dK/dV back to the full KV length.
             if varlen:
                 lo, hi = 0, seqlen_k
                 if varlen_shift_bound is not None:
@@ -982,10 +982,12 @@ def _attention_backward_chunked(
                 )
             q_leaf = q[:, row_start:row_end].detach().float().requires_grad_()
             with torch.enable_grad():
+                k_tile = k_leaf[:, lo:hi]
+                v_tile = v_leaf[:, lo:hi]
                 out_chunk = _sdpa_bshd(
                     q_leaf,
-                    k_leaf[:, lo:hi],
-                    v_leaf[:, lo:hi],
+                    k_tile,
+                    v_tile,
                     attn_mask=attn_mask,
                     scale=softmax_scale,
                 )
@@ -996,9 +998,10 @@ def _attention_backward_chunked(
                         out_chunk,
                     )
             dq_chunk, dk_chunk, dv_chunk = torch.autograd.grad(
-                out_chunk, (q_leaf, k_leaf, v_leaf), dout_chunk.float()
+                out_chunk, (q_leaf, k_tile, v_tile), dout_chunk.float()
             )
         else:
+            lo, hi = 0, seqlen_k
             q_chunk_leaf = q[:, row_start:row_end].detach().requires_grad_()
             with torch.enable_grad():
                 out_chunk, lse_chunk = _attention_forward(
@@ -1030,8 +1033,8 @@ def _attention_backward_chunked(
             if dsink is not None:
                 dsink += grads[3]
         dq_chunks.append(dq_chunk)
-        dk_acc += dk_chunk.float()
-        dv_acc += dv_chunk.float()
+        dk_acc[:, lo:hi].add_(dk_chunk)
+        dv_acc[:, lo:hi].add_(dv_chunk)
     if dq_chunks:
         dq = torch.cat(dq_chunks, dim=1)
     else:

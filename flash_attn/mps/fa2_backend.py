@@ -44,6 +44,7 @@ Perf-only knobs (``num_splits``, ``deterministic``, ``zero_tensors``,
 
 import torch
 
+from flash_attn.mps import core
 from flash_attn.mps.core import mps_flash_attn_func
 from flash_attn.mps.varlen import mps_flash_attn_varlen
 
@@ -86,9 +87,9 @@ def _skipped_lse(q):
 
     A 0-element tensor, never a garbage-filled full-shape one: any consumer
     that tries to read it fails loudly on shape, instead of silently using
-    wrong numbers. The FA2 interface only passes ``need_lse=False`` when it
-    has proven nothing can observe the lse (no backward will run and the
-    caller did not ask for it) — see ``_need_lse_kwargs`` in
+    wrong numbers. The FA2 interface only passes ``need_lse=False`` when
+    the caller did not ask for it. Backward recomputes the normalizer.
+    See ``_need_lse_kwargs`` in
     ``flash_attn/flash_attn_interface.py``.
     """
     return torch.empty((0,), dtype=torch.float32, device=q.device)
@@ -289,10 +290,9 @@ def bwd(
     reads gradients through those tensors; only ``softmax_d`` is consumed from
     the return value).
 
-    Implementation: recompute + ``torch.autograd.grad`` over the shared core
-    (flash-attention recomputes in its backward too — this is the same math,
-    just not fused). ``softmax_lse``/``rng_state`` are not needed for that and
-    are ignored.
+    Differentiate one SDPA call for short, simple cases. Otherwise enter
+    the core's chunked backward directly. Neither path reads ``softmax_lse``
+    or ``rng_state``.
 
     Returns:
         (dq, dk, dv, softmax_d)
@@ -314,22 +314,45 @@ def bwd(
         dk.zero_()
         dv.zero_()
         return dq, dk, dv, _softmax_d_dense(dout, out, seqlen_q)
-    q_l = q.detach().requires_grad_()
-    k_l = k.detach().requires_grad_()
-    v_l = v.detach().requires_grad_()
-    with torch.enable_grad():
-        out_r, _ = mps_flash_attn_func(
-            q_l,
-            k_l,
-            v_l,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            window_size=_window(window_size_left, window_size_right),
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_lse=False,
-        )
-    dq_c, dk_c, dv_c = torch.autograd.grad(out_r, (q_l, k_l, v_l), dout)
+    window = _window(window_size_left, window_size_right)
+    # Long causal/local sequences can skip entire KV regions. For other
+    # masks keep the direct SDPA path within the core's autograd budget.
+    # Going through MPSFlashAttnFunc here would compute an additional
+    # forward only to discard its output in the recompute backward.
+    score_elements = q.shape[0] * q.shape[2] * seqlen_q * seqlen_k
+    can_trim = (
+        (causal or window != (None, None))
+        and seqlen_q >= 2 * core._Q_CHUNK_SIZE_BWD
+        and q.dtype in (torch.float16, torch.bfloat16)
+    )
+    out_r = None
+    if (
+        softcap == 0.0
+        and alibi_slopes is None
+        and score_elements <= core._SDPA_AUTOGRAD_MAX_ELEMENTS
+        and not can_trim
+    ):
+        leaves = tuple(x.detach().requires_grad_() for x in (q, k, v))
+        with torch.enable_grad():
+            out_r = core._sdpa_out(
+                *leaves, softmax_scale=softmax_scale, causal=causal, window_size=window
+            )
+    if out_r is not None:
+        dq_c, dk_c, dv_c = torch.autograd.grad(out_r, leaves, dout)
+    else:
+        with torch.no_grad():
+            dq_c, dk_c, dv_c, _ = core._attention_backward_chunked(
+                dout,
+                None,
+                q,
+                k,
+                v,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+            )
     dq.copy_(dq_c)
     dk.copy_(dk_c)
     dv.copy_(dv_c)

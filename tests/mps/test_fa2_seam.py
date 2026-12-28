@@ -420,16 +420,7 @@ def test_fa2_softmax_scale():
 
 
 def test_fa2_need_lse_gate(monkeypatch):
-    """Phase 3c: the lse pass runs iff something can observe softmax_lse.
-
-    The gate (flash_attn_interface._need_lse_kwargs) skips the streaming lse
-    pass exactly when no backward will run AND the caller did not ask for the
-    lse. Every observable-lse path must still produce the real thing:
-    return_attn_probs=True (which surfaces softmax_lse even with
-    dropout_p == 0), flash_attn_with_kvcache(return_softmax_lse=True), any
-    direct call into _flash_attn_forward / the backend ABI (third-party code,
-    e.g. ring attention, consumes softmax_lse from those), and training.
-    """
+    """Only user-visible LSE and direct ABI calls require a normalizer pass."""
     import flash_attn.mps.core as core
     import flash_attn.mps.fa2_backend as fa2_backend
     from flash_attn.flash_attn_interface import _flash_attn_forward
@@ -476,14 +467,20 @@ def test_fa2_need_lse_gate(monkeypatch):
         _, lse_ref = mps_flash_attn_func(q, k, v, causal=True, return_lse=True)
     torch.testing.assert_close(lse, lse_ref, rtol=0, atol=0)
 
-    # 3. Training: grad enabled + an input requires grad -> lse is computed
-    # (saved for backward per the C-extension contract) and grads flow.
+    # 3. Training recomputes the normalizer. Explicitly requesting LSE
+    # must leave the output and all three gradients unchanged.
     calls.clear()
     qg, kg, vg = (x.clone().requires_grad_() for x in (q, k, v))
     out = flash_attn_func(qg, kg, vg, causal=True)
-    assert calls, "training forward keeps computing lse (saved for backward)"
-    out.sum().backward()
-    assert qg.grad is not None and bool(qg.grad.abs().sum() > 0)
+    g = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (qg, kg, vg), g)
+    assert not calls
+    out2, lse2, _ = flash_attn_func(qg, kg, vg, causal=True, return_attn_probs=True)
+    assert calls
+    torch.testing.assert_close(lse2, lse_ref)
+    torch.testing.assert_close(out2, out)
+    for got, expected in zip(grads, torch.autograd.grad(out2, (qg, kg, vg), g)):
+        torch.testing.assert_close(got, expected)
 
     # 4. kvcache: no backward exists, so return_softmax_lse is the only consumer.
     calls.clear()
@@ -507,6 +504,17 @@ def test_fa2_need_lse_gate(monkeypatch):
         flash_attn_varlen_func(qp, kp, vp, cu, cu, seqlen, seqlen, causal=True)
     assert not calls, "varlen inference must skip the lse pass"
 
+    qp.requires_grad_()
+    var_out = flash_attn_varlen_func(qp, kp, vp, cu, cu, seqlen, seqlen, causal=True)
+    (dq,) = torch.autograd.grad(var_out, qp, g.flatten(0, 1))
+    assert not calls
+    torch.testing.assert_close(dq, grads[0].flatten(0, 1))
+    _, var_lse, _ = flash_attn_varlen_func(
+        qp, kp, vp, cu, cu, seqlen, seqlen, causal=True, return_attn_probs=True
+    )
+    assert calls
+    torch.testing.assert_close(var_lse, lse_ref.transpose(0, 1).reshape(h, -1))
+
     # 6. Direct (third-party-style) calls default to need_lse=True: a real lse.
     calls.clear()
     _, lse_direct, _, _ = _flash_attn_forward(
@@ -520,3 +528,62 @@ def test_fa2_need_lse_gate(monkeypatch):
     )
     assert calls, "direct backend-ABI callers always get a real lse"
     assert lse_abi.shape == (batch, h, seqlen)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("sq,sk,window", [(1041, 1041, (-1, -1)), (1041, 811, (37, 0))])
+def test_fa2_trimmed_backward(dtype, sq, sk, window, monkeypatch):
+    """Three query chunks, overlapping KV slices and a short final chunk."""
+    import flash_attn.mps.core as core
+
+    q, k, v = _make_qkv(1, sq, sk, 4, 2, 32, dtype, seed=97)
+    g = torch.randn_like(q)
+    _, ref, _, pt = _oracle(q, k, v, g, causal=True, window_size=window)
+    inputs = [x.to(DEVICE).requires_grad_() for x in (q, k, v)]
+    out = flash_attn_func(*inputs, causal=True, window_size=window)
+
+    widths = []
+    sdpa = core._sdpa_bshd
+
+    def record_width(q, k, v, **kwargs):
+        widths.append(k.shape[1])
+        return sdpa(q, k, v, **kwargs)
+
+    monkeypatch.setattr(core, "_sdpa_bshd", record_width)
+    grads = torch.autograd.grad(out, inputs, g.to(DEVICE))
+    assert len(widths) == 3 and min(widths) < sk
+    for name, actual, expected, baseline in zip(("dq", "dk", "dv"), grads, ref, pt):
+        check_tensor_budget(name, actual, expected, baseline, dtype)
+
+
+def test_fa2_over_budget_skips_redundant_forward(monkeypatch):
+    import flash_attn.mps.core as core
+
+    inputs = [
+        torch.randn(
+            1, 96, 2, 32, device=DEVICE, dtype=torch.float16, requires_grad=True
+        )
+        for _ in range(3)
+    ]
+    out = flash_attn_func(*inputs)
+    g = torch.randn_like(out)
+    ref = torch.autograd.grad(out, inputs, g, retain_graph=True)
+    monkeypatch.setattr(core, "_SDPA_AUTOGRAD_MAX_ELEMENTS", 1)
+
+    def unexpected_forward(*args, **kwargs):
+        pytest.fail("backward re-entered the full attention forward")
+
+    monkeypatch.setattr(core, "_sdpa_out", unexpected_forward)
+    actual = torch.autograd.grad(out, inputs, g)
+    for got, expected in zip(actual, ref):
+        torch.testing.assert_close(got, expected, atol=1e-3, rtol=1e-3)
+
+
+def test_fa2_training_preserves_fp32_forward():
+    torch.manual_seed(98)
+    inputs = [
+        torch.randn(1, 63, 2, 32, device=DEVICE, requires_grad=True) for _ in range(3)
+    ]
+    plain = flash_attn_func(*inputs, causal=True)
+    requested, _, _ = flash_attn_func(*inputs, causal=True, return_attn_probs=True)
+    torch.testing.assert_close(plain, requested, atol=0, rtol=0)

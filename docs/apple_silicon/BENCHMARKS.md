@@ -1,4 +1,6 @@
-# FlashAttention on Apple Silicon — Phase 2 Benchmarks · Phase 3a/3b/3c Results
+# FlashAttention on Apple Silicon — Benchmarks
+
+See [Phase 3d](#phase-3d--fa2-training) for the December 2026 training results.
 
 > **Phase 3a (2026-07-12) — the two batching wins, landed.** Work items 1
 > and 2 of the Phase 3 list below are done; the section
@@ -667,3 +669,39 @@ by design), paged-KV `block_table` (raises), rotary-in-kvcache (the test's
 own oracle needs triton). Deterministic 1500-test random sample of the
 508,774-test suite (seed 1337): **479 passed, 1021 skipped
 (271 dropout + 435 paged-KV + 315 rotary), 0 failed, 100 s.**
+
+## Phase 3d — FA2 training
+
+On the M4 Max with PyTorch 2.16.0, I compared the public FA2 API at
+`3e3bcea` with the chunked backward changes. Each run used fp16, eight heads,
+head dimension 64 and a fixed random output gradient. Backward reuses the
+forward graph. Training includes a fresh forward and backward. Neither case
+includes an optimizer step.
+
+The table shows the range of two run medians in milliseconds, rounded to
+one decimal. The first run timed the baseline first with nine iterations,
+then the second reversed the order with 15 iterations. Both used three
+warmups and synchronized MPS around each measurement.
+
+| Batch × tokens | Attention | Backward before | Backward after | Training before | Training after | Extra backward MiB before → after |
+|---|---|---:|---:|---:|---:|---:|
+| 2 × 1024 | causal | 14.6–14.8 | 15.2–15.4 | 21.5–25.0 | 14.1–16.1 | 166–168 → 117 |
+| 2 × 2048 | causal | 47.9–53.9 | 31.5–33.3 | 54.8–69.1 | 40.6–40.9 | 592–600 → 222 |
+| 1 × 4096 | causal | 103.1–104.1 | 67.0–85.5 | 103.0–137.8 | 69.7–81.5 | 1092–1112 → 221–229 |
+| 1 × 4096 | causal, left window 256 | 115.4–122.9 | 23.4–27.7 | 157.0–164.2 | 31.9–32.3 | 1128 → 91–92 |
+| 2 × 2048 | noncausal | 19.4–54.4 | 47.0–56.0 | 30.3–73.1 | 48.2–51.1 | 608–609 → 608–612 |
+
+The clearest benefit is local attention. Only visible K/V slices participate
+in each chunk's backward. At 1,024 tokens backward alone was slightly slower,
+while the full step benefited from skipping the unrequested LSE pass. The
+noncausal control uses the same direct SDPA backward in both versions.
+Timings varied substantially under load, especially for that control, so
+these results do not establish a speedup for noncausal attention. Memory
+figures sample live PyTorch allocations above the start of the operation
+and can miss brief peaks. They exclude Metal driver and allocator caches.
+
+Run the same script against each checkout, setting `PYTHONPATH` to its root.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_backward.py --iters 15
+```

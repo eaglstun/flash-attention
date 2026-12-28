@@ -125,31 +125,19 @@ else:
     _torch_register_fake_wrapper = noop_register_fake_wrapper
 
 
-def _need_lse_kwargs(is_grad: bool, return_softmax: bool) -> dict:
-    """MPS only (Phase 3c): tell the backend whether anything can ever read
-    ``softmax_lse``, so it can skip the lse pass — which costs multiples of
-    the entire fused attention forward on MPS (docs/apple_silicon/BENCHMARKS.md).
+def _need_lse_kwargs(q: torch.Tensor, is_grad: bool, return_softmax: bool) -> dict:
+    """Only public callers requesting probabilities can observe the MPS LSE.
 
-    The lse is computed unless BOTH consumers are provably absent:
-
-    - ``is_grad`` False: no backward will run, so nothing is saved for it.
-      (When it IS saved, the MPS recompute backward never actually reads the
-      lse — but training keeps computing it anyway: conservative, and the
-      forward-cost there is amortized by the much larger backward.)
-    - ``return_softmax`` False: the *user's* ``return_attn_probs``. When True
-      the autograd Function returns ``(out, softmax_lse, S_dmask)`` to the
-      caller even with ``dropout_p == 0`` — in which case the backend itself
-      is called with ``return_softmax=False`` — so this must be the public
-      flag, NOT the ``return_softmax and dropout_p > 0`` value the backend
-      receives.
-
-    On CUDA this returns ``{}``: the op call and its schema are unchanged.
-    A skipped lse is a 0-element placeholder (see fa2_backend._skipped_lse),
-    never garbage values.
+    Both MPS backward adapters recompute the normalizer. They accept the
+    empty placeholder even during training. Use the public flag here since
+    callers receive LSE even when zero dropout disables the backend mask.
+    Direct backend calls still default to a real LSE. CUDA keeps its schema.
     """
-    if _USE_MPS_BACKEND:
-        return {"need_lse": is_grad or return_softmax}
-    return {}
+    if not _USE_MPS_BACKEND:
+        return {}
+    # Requesting LSE also selects the chunked fp32 training forward. Keep
+    # its stricter rounding behavior even if the user discards the LSE.
+    return {"need_lse": return_softmax or (is_grad and q.dtype == torch.float32)}
 
 
 def _flash_attn_forward(
@@ -648,7 +636,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
-            **_need_lse_kwargs(is_grad, return_softmax),
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
@@ -738,7 +726,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
             block_table=None,
-            **_need_lse_kwargs(is_grad, return_softmax),
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, cu_seqlens, rng_state)
@@ -829,7 +817,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
-            **_need_lse_kwargs(is_grad, return_softmax),
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
@@ -926,7 +914,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
             block_table=None,
-            **_need_lse_kwargs(is_grad, return_softmax),
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(
@@ -1022,7 +1010,7 @@ class FlashAttnFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
-            **_need_lse_kwargs(is_grad, return_softmax),
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
@@ -1119,7 +1107,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0,
             block_table=block_table,
-            **_need_lse_kwargs(is_grad, return_softmax),
+            **_need_lse_kwargs(q, is_grad, return_softmax),
         )
         if is_grad:
             ctx.save_for_backward(
@@ -1785,8 +1773,6 @@ def flash_attn_with_kvcache(
         softcap,
         rotary_interleaved,
         num_splits,
-        # No backward exists for fwd_kvcache (matches CUDA), so the only
-        # possible lse consumer is return_softmax_lse=True — is_grad=False.
-        **_need_lse_kwargs(False, return_softmax_lse),
+        **_need_lse_kwargs(q, False, return_softmax_lse),
     )
     return (out, softmax_lse) if return_softmax_lse else out
