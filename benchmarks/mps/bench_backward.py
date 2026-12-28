@@ -13,10 +13,10 @@ from common import TorchMemHighWater, median_iqr, time_op
 from flash_attn import flash_attn_func
 
 
-def benchmark(batch, length, dtype, iters, *, causal, window_size=(-1, -1)):
+def benchmark(batch, length, dtype, iters, *, causal, head_dim=64, window_size=(-1, -1)):
     torch.manual_seed(97)
     inputs = [
-        torch.randn(batch, length, 8, 64, device="mps", dtype=dtype, requires_grad=True)
+        torch.randn(batch, length, 8, head_dim, device="mps", dtype=dtype, requires_grad=True)
         for _ in range(3)
     ]
     grad = torch.randn_like(inputs[0])
@@ -49,6 +49,7 @@ def benchmark(batch, length, dtype, iters, *, causal, window_size=(-1, -1)):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iters", type=int, default=10)
+    parser.add_argument("--head-dim", type=int, choices=(64, 128), default=64)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument(
         "--compare-metal",
@@ -57,21 +58,21 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     dtype = torch.bfloat16 if args.bf16 else torch.float16
-    print(f"PyTorch {torch.__version__}, {dtype}, h=8, d=64")
+    print(f"PyTorch {torch.__version__}, {dtype}, h=8, d={args.head_dim}")
     if args.compare_metal:
         from flash_attn.mps import metal_backward
 
-        if metal_backward._kernel(dtype) is None:
-            parser.error("Metal backward is unavailable on this device or PyTorch build")
         modes = ["0", "1"] if args.compare_metal == "baseline-first" else ["1", "0"]
         for length in (1024, 2048, 4096):
+            if metal_backward._kernel(dtype, args.head_dim, length) is None:
+                parser.error("Metal backward is unavailable on this device or PyTorch build")
             for causal in (True, False):
                 for mode in modes:
                     os.environ["FLASH_ATTENTION_MPS_METAL_BACKWARD"] = mode
                     print("Metal" if mode == "1" else "Baseline", flush=True)
-                    benchmark(1, length, dtype, args.iters, causal=causal)
+                    benchmark(1, length, dtype, args.iters, head_dim=args.head_dim, causal=causal)
         raise SystemExit(0)
     for batch, length in [(2, 1024), (2, 2048), (1, 4096)]:
-        benchmark(batch, length, dtype, args.iters, causal=True)
-    benchmark(1, 4096, dtype, args.iters, causal=True, window_size=(256, 0))
-    benchmark(2, 2048, dtype, args.iters, causal=False)
+        benchmark(batch, length, dtype, args.iters, head_dim=args.head_dim, causal=True)
+    benchmark(1, 4096, dtype, args.iters, head_dim=args.head_dim, causal=True, window_size=(256, 0))
+    benchmark(2, 2048, dtype, args.iters, head_dim=args.head_dim, causal=False)

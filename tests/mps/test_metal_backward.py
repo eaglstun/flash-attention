@@ -17,7 +17,9 @@ MODE = "FLASH_ATTENTION_MPS_METAL_BACKWARD"
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("packed", [True, False])
-def test_public_backward(monkeypatch, dtype, causal, packed):
+@pytest.mark.parametrize("dim,length", [(64, 96), (128, 96), (128, 128), (125, 128)])
+def test_public_backward(monkeypatch, dtype, causal, packed, dim, length):
+    """Cover both tile widths and FA2 padding an odd head size to 128."""
     if not hasattr(torch.mps, "compile_shader"):
         pytest.skip("torch.mps.compile_shader unavailable")
     monkeypatch.setenv(MODE, "1")
@@ -31,7 +33,7 @@ def test_public_backward(monkeypatch, dtype, causal, packed):
 
     monkeypatch.setattr(metal_backward, "dense_backward", record)
     torch.manual_seed(19)
-    qkv = torch.randn(2, 96, 3, 3, 64).to(dtype)
+    qkv = torch.randn(2, length, 3, 3, dim).to(dtype)
     g = torch.randn_like(qkv[:, :, 0])
 
     def oracle(upcast):
@@ -54,14 +56,17 @@ def test_public_backward(monkeypatch, dtype, causal, packed):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("scale,causal", [(0.0, True), (0.21, True), (0.21, False)])
-def test_long_default(monkeypatch, dtype, scale, causal):
+@pytest.mark.parametrize("dim", [64, 128])
+def test_long_backward(monkeypatch, dtype, scale, causal, dim):
     """Test raw fp32 accumulators, custom scaling and contiguous offset views."""
     if not hasattr(torch.mps, "compile_shader"):
         pytest.skip("torch.mps.compile_shader unavailable")
     monkeypatch.delenv(MODE, raising=False)
+    if dim == 128 and not causal:
+        monkeypatch.setenv(MODE, "1")
     torch.manual_seed(47)
     length = 2048 if causal else 4096
-    src = torch.randn(4, 1, length, 1, 64).to(dtype)
+    src = torch.randn(4, 1, length, 1, dim).to(dtype)
     q, k, v, g = src.float().requires_grad_().unbind()
     # Explicit softmax keeps scale=0 well-defined. CPU SDPA on PyTorch
     # 2.16 returns NaNs in dV for that causal case.
@@ -95,9 +100,11 @@ def test_fallback(monkeypatch):
     monkeypatch.delenv(MODE, raising=False)
     check(1024)
     check(2048)
+    check(4096, dim=128)
     monkeypatch.setenv(MODE, "1")
     check(127)
-    check(128, dim=128)
+    check(128, dim=96)
+    check(144, dim=128)
     check(128, dtype=torch.float32)
     check(128, kv_heads=1)
     check(128, kv_length=256)
@@ -105,7 +112,7 @@ def test_fallback(monkeypatch):
 
 def test_unavailable_compiler(monkeypatch):
     monkeypatch.setenv(MODE, "1")
-    monkeypatch.setattr(metal_backward, "_kernel", lambda dtype: None)
+    monkeypatch.setattr(metal_backward, "_kernel", lambda dtype, dim, length: None)
     q = torch.randn(1, 64, 1, 64, device="mps", dtype=torch.float16, requires_grad=True)
     out = flash_attn_func(q, q, q, causal=True)
     grad = torch.autograd.grad(out.sum(), q)[0]

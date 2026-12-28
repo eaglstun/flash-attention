@@ -736,3 +736,28 @@ The comparison forces the Metal path even below the automatic cutoffs.
 PYTHONPATH=. python benchmarks/mps/bench_backward.py --compare-metal baseline-first --iters 11
 PYTHONPATH=. python benchmarks/mps/bench_backward.py --compare-metal metal-first --iters 11
 ```
+
+### Head dimension 128
+
+The same M4 Max and PyTorch 2.16.0 setup used fp16, batch size 1 and eight
+heads. Each run used three warmups and nine synchronized iterations. The
+table shows the range of the two medians in milliseconds, with the order
+reversed between runs. Extra memory is sampled live allocation above the
+start of backward, in MiB. The sampler can miss short-lived allocations.
+
+| Tokens | Attention | PyTorch backward | Metal backward | PyTorch training | Metal training | Extra backward MiB, PyTorch → Metal |
+|---|---|---:|---:|---:|---:|---:|
+| 2048 | causal | 30.4–38.3 | 16.0 | 33.3–40.0 | 22.0–23.2 | 156–164 → 12–16 |
+| 4096 | causal | 95.2–97.4 | 87.1–102.2 | 99.7–101.5 | 79.6–88.1 | 302–318 → 72–104 |
+| 4096 | noncausal | 81.5–134.7 | 165.3–204.7 | 114.0–133.6 | 157.8–168.7 | 1160–1232 → 40–88 |
+
+At 2,048 tokens the causal path was faster in both runs. At 4,096 tokens
+causal backward timings overlapped, while the combined forward and backward
+took less time in both runs. The noncausal path saved over 1 GiB of sampled
+temporary memory at 4,096 tokens but was slower in both runs. It remains
+opt-in for this head dimension.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim 128 --compare-metal baseline-first --iters 9
+PYTHONPATH=. python benchmarks/mps/bench_backward.py --head-dim 128 --compare-metal metal-first --iters 9
+```
