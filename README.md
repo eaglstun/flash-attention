@@ -79,9 +79,11 @@ is available. Set `FLASH_ATTENTION_BACKEND=mps` to force it. FA4 dispatches
 by tensor device. Both use PyTorch scaled dot product attention when possible
 and a chunked implementation for features such as softcap. FA4 supports
 gradients through `learnable_sink` and the returned log-sum-exp.
-For long, dense FP16 or BF16 sequences with head dimension 64 or 128, FA2 can
-use a [fused Metal backward](docs/apple_silicon/MPS_STATUS.md#fused-metal-backward)
-to reduce training memory. This includes grouped-query attention (GQA) and
+
+For long FP16 or BF16 sequences with head dimension 64 or 128, FA2 can
+use a [fused Metal forward](docs/apple_silicon/MPS_STATUS.md#fused-metal-forward)
+and [backward](docs/apple_silicon/MPS_STATUS.md#fused-metal-backward).
+FA2 selects each pass independently. This includes grouped-query attention (GQA) and
 multi-query attention (MQA), where several query heads share keys and values.
 For cross-attention, Q and KV can have different lengths, including odd
 lengths like 4,097. With `causal=True`, the last query lines up with the
@@ -90,7 +92,9 @@ see no keys and have zero output and zero query gradient.
 
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
 window_size=(256, 0))`. Each query can see the aligned key and up to 256
-earlier keys. The Metal backward skips blocks outside that window.
+earlier keys. Both Metal kernels skip blocks outside that window. On an
+M4 Max with 8,192 tokens, the [forward benchmark](docs/apple_silicon/BENCHMARKS.md#fused-metal-forward)
+for this window took about 0.84 ms with Metal and 15 ms with PyTorch.
 
 Limitations include dropout, paged KV, rotary embedding inside the KV cache,
 CUDA kernel configurations, quantization scales, CuTe callbacks, block sparsity,

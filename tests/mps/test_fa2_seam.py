@@ -433,6 +433,8 @@ def test_fa2_need_lse_gate(monkeypatch):
         calls.append(1)
         return orig(*args, **kwargs)
 
+    # This test counts separate PyTorch normalizer passes. Metal fuses LSE.
+    monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_FORWARD", "0")
     monkeypatch.setattr(core, "_lse_forward", spy)
 
     torch.manual_seed(19)
