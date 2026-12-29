@@ -100,7 +100,7 @@ if __name__ == "__main__":
     print(f"PyTorch {torch.__version__}, {dtype}, h=8, kv={args.kv_heads}, d={args.head_dim}")
     run = partial(benchmark, head_dim=args.head_dim, kv_heads=args.kv_heads)
     if args.compare_metal:
-        from flash_attn.mps import metal_backward
+        from flash_attn.mps import metal_backward, metal_common
 
         modes = ["0", "1"] if args.compare_metal == "baseline-first" else ["1", "0"]
         for length in args.lengths or (1024, 2048, 4096):
@@ -108,7 +108,7 @@ if __name__ == "__main__":
                 left, right = args.window_size or (-1, -1)
                 window = (left, 0 if causal and args.window_size else right)
                 kv_length = args.kv_length or length
-                _, _, windowed = metal_backward._window_bounds(length, kv_length, causal, window)
+                _, _, windowed = metal_common.window_bounds(length, kv_length, causal, window)
                 if (
                     metal_backward._kernel(dtype, args.head_dim, length, kv_length, windowed)
                     is None

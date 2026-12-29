@@ -3,8 +3,9 @@
 ``flash_attn/flash_attn_interface.py`` binds its entire compute backend to a single
 module named ``flash_attn_gpu`` and calls exactly five functions on it, all
 positionally: ``fwd``, ``varlen_fwd``, ``bwd``, ``varlen_bwd``, ``fwd_kvcache``.
-This module mirrors that ABI for Apple Silicon by delegating to the shared,
-parity-tested MPS core (``flash_attn/mps/core.py``) and the varlen driver
+This module mirrors that ABI for Apple Silicon. Dense attention can use
+fused Metal forward and backward kernels. Other calls use the shared
+MPS core (``flash_attn/mps/core.py``) and the varlen driver
 (``flash_attn/mps/varlen.py``). See docs/apple_silicon/MPS_STATUS.md for the
 feature matrix and performance caveats.
 
@@ -44,7 +45,7 @@ Perf-only knobs (``num_splits``, ``deterministic``, ``zero_tensors``,
 
 import torch
 
-from flash_attn.mps import core, metal_backward
+from flash_attn.mps import core, metal_backward, metal_forward
 from flash_attn.mps.core import mps_flash_attn_func
 from flash_attn.mps.varlen import mps_flash_attn_varlen
 
@@ -173,22 +174,36 @@ def fwd(
     if return_softmax:
         _unsupported("return_attn_probs / S_dmask (return_softmax=True)")
     with torch.no_grad():
-        # Split path (Phase 3b): SDPA computes out at Apple's fused speed and
-        # a streaming fp32 pass computes the lse this ABI is obliged to
-        # return; softcap/ALiBi fall back to the chunked core internally.
-        # need_lse=False (Phase 3c) rides the pure-SDPA fast path instead.
-        out_c, lse = mps_flash_attn_func(
-            q,
-            k,
-            v,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            window_size=_window(window_size_left, window_size_right),
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_lse=need_lse,
-        )
-        lse = _flip_lse_inf(lse) if need_lse else _skipped_lse(q)
+        window = _window(window_size_left, window_size_right)
+        result = None
+        if softcap == 0.0 and alibi_slopes is None:
+            result = metal_forward.dense_forward(
+                q,
+                k,
+                v,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window,
+                need_lse=need_lse,
+            )
+        if result is None:
+            out_c, lse = mps_flash_attn_func(
+                q,
+                k,
+                v,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+                return_lse=need_lse,
+            )
+            if need_lse:
+                lse = _flip_lse_inf(lse)
+        else:
+            out_c, lse = result
+        if not need_lse:
+            lse = _skipped_lse(q)
     S_dmask, rng_state = _empty_aux(q)
     return _fill_out(out, out_c), lse, S_dmask, rng_state
 

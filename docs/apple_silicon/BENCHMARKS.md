@@ -913,3 +913,49 @@ for order in baseline-first metal-first; do
     done
 done
 ```
+
+### Fused Metal forward
+
+These timings compare the public FA2 forward with the Metal forward disabled
+and forced. Each range covers two runs in opposite orders on an M4 Max with
+PyTorch 2.16.0. Each run used three warmups and seven synchronized iterations.
+Times are medians in milliseconds for fp16, batch size 1, eight query heads
+and two KV heads. Q and KV are token counts.
+
+| Q | KV | Head dimension | Mask | LSE requested | PyTorch | Metal |
+|---:|---:|---:|---|---|---:|---:|
+| 4096 | 4096 | 64 | None | No | 2.90–2.93 | 4.03–4.04 |
+| 4096 | 4096 | 64 | Causal | No | 1.74–1.76 | 2.28–2.30 |
+| 4096 | 4096 | 64 | Causal | Yes | 9.30–9.34 | 2.32–2.33 |
+| 4096 | 4096 | 128 | Causal | Yes | 11.90–11.97 | 8.00 |
+| 4096 | 2048 | 64 | Causal | No | 1.97–2.00 | 0.90–0.91 |
+| 4096 | 2048 | 128 | Causal | No | 3.39–3.54 | 2.24–2.25 |
+| 4096 | 4096 | 64 | Window (256, 63) | No | 3.91–3.97 | 0.54–0.55 |
+| 4096 | 4096 | 128 | Window (256, 63) | No | 6.66–6.68 | 1.59 |
+| 8192 | 8192 | 64 | Window (256, 0) | No | 14.93–14.96 | 0.83–0.84 |
+| 8192 | 8192 | 64 | Window (256, 63) | No | 15.75–15.77 | 0.92–0.94 |
+| 8192 | 8192 | 128 | Window (256, 63) | No | 25.78–27.78 | 3.02–3.05 |
+
+The [automatic selection rules](MPS_STATUS.md#fused-metal-forward) keep
+ordinary dense attention on SDPA. Metal can skip most tiles for narrow
+windows or fully masked prefixes. It can also compute the requested LSE
+while processing the values, saving a separate pass over Q and K.
+
+With the existing Metal backward active in both runs, forward plus backward
+at 4,096 tokens, head dimension 64 and window (256, 63) took 5.90–5.93 ms
+with PyTorch forward and 2.45–2.93 ms with Metal forward. Causal attention
+with 4,096 queries and 2,048 keys took 4.95–4.97 ms and 3.88–3.98 ms
+respectively.
+
+Run each command again with `--metal-first` to reverse the order. Use
+`--bf16` for bfloat16 and `--kv-heads 8` for multi-head attention.
+
+```sh
+export PYTHONPATH=.
+for dim in 64 128; do
+    python benchmarks/mps/bench_forward.py --head-dim "$dim" --lengths 4096 8192 --window-size 256 63
+    python benchmarks/mps/bench_forward.py --head-dim "$dim" --lengths 8192 --window-size 256 0 --causal
+    python benchmarks/mps/bench_forward.py --head-dim "$dim" --lengths 4096 --causal --lse
+    python benchmarks/mps/bench_forward.py --head-dim "$dim" --lengths 4096 --kv-length 2048 --causal
+done
+```

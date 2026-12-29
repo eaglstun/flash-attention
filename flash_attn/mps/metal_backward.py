@@ -15,43 +15,10 @@ import os
 
 import torch
 
+from flash_attn.mps.metal_common import compile_kernel, padded_length, window_bounds
+
 
 _SOURCE = r"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using InputTile = simdgroup_matrix<INPUT_TYPE, 8, 8>;
-using Tile = simdgroup_float8x8;
-constant uint D = HEAD_DIM;
-constant uint B = BLOCK_ROWS;
-
-// Each lane owns two adjacent columns in an 8x8 fragment. Check this
-// layout once on the actual device before relying on it for reductions.
-inline uint row(uint lane) { return ((lane >> 1) & 3) | ((lane >> 2) & 4); }
-inline uint col(uint lane) { return (lane & 1) * 2 + ((lane >> 1) & 4); }
-inline thread float2& pair_of(thread Tile& a) {
-    return reinterpret_cast<thread float2&>(a.thread_elements());
-}
-
-kernel void check_layout(device float* dst [[buffer(0)]],
-                         uint lane [[thread_index_in_simdgroup]],
-                         uint width [[threads_per_simdgroup]]) {
-    if (width != 32) return;
-    Tile a;
-    pair_of(a) = float2(0, 1) + float(8 * row(lane) + col(lane));
-    simdgroup_store(a, dst, 8);
-}
-
-inline float row_max(float x) {
-    x = max(x, simd_shuffle_xor(x, 1));
-    return max(x, simd_shuffle_xor(x, 8));
-}
-inline float2 row_sum(float2 x) {
-    x += simd_shuffle_xor(x, 1);
-    return x + simd_shuffle_xor(x, 8);
-}
-
 // One SIMD group owns 8 rows of dQ or of (dK, dV). KV evaluates
 // transposed tiles so all three gradients have a single writer.
 // (a,b) have fixed row indices and (c,e) stream through in blocks of B rows.
@@ -249,62 +216,15 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
 """
 
 
-def _padded_length(length):
-    # Four SIMD groups of eight rows need a full threadgroup's worth of storage.
-    return (length + 31) // 32 * 32
-
-
-def _window_bounds(length, kv_length, causal, window_size):
-    """Clamp radii around i + kv_length - length, using logical lengths."""
-
-    def radius(value, maximum):
-        if value is None:
-            return maximum
-        value = int(value)
-        return maximum if value < 0 else min(value, maximum)
-
-    # The last query aligns with the last key. The first query can be
-    # before key zero, so an unbounded right side needs length - 1.
-    left = radius(window_size[0], kv_length - 1)
-    right = 0 if causal else radius(window_size[1], length - 1)
-    # Only square causal attention can use the diagonal-only mask.
-    diagonal = length == kv_length and right == 0
-    windowed = left < kv_length - 1 or (right < length - 1 and not diagonal)
-    return left, right, windowed
-
-
 def _kernel(dtype, dim, length, kv_length, windowed):
-    pq, pk = _padded_length(length), _padded_length(kv_length)
+    pq, pk = padded_length(length), padded_length(kv_length)
     block_rows = 64 if dim == 128 and pq % 64 == 0 and pk % 64 == 0 else 32
     return _compile_kernel(dtype, dim, block_rows, pq != length or pk != kv_length, windowed)
 
 
 @functools.lru_cache(maxsize=24)
 def _compile_kernel(dtype, dim, block_rows, has_tail, windowed):
-    if not hasattr(torch.mps, "compile_shader"):
-        return None
-    try:
-        # Specialize both the row stride and fragment counts at compile time.
-        input_type = "half" if dtype == torch.float16 else "bfloat"
-        source = (
-            _SOURCE.replace("INPUT_TYPE", input_type)
-            .replace("HEAD_DIM", str(dim))
-            .replace("BLOCK_ROWS", str(block_rows))
-            .replace("HAS_TAIL", "true" if has_tail else "false")
-            .replace("HAS_WINDOW", "true" if windowed else "false")
-        )
-        lib = torch.mps.compile_shader(source)
-        # Resolve both pipelines now. Some devices accept the source but
-        # cannot create a pipeline for a particular matrix type.
-        kernel = lib.dense_backward
-        check = lib.check_layout
-    except (SyntaxError, RuntimeError):
-        return None
-    probe = torch.full((64,), -1.0, device="mps", dtype=torch.float32)
-    check(probe, threads=32, group_size=32)
-    if torch.equal(probe.cpu(), torch.arange(64, device="cpu", dtype=torch.float32)):
-        return kernel
-    return None
+    return compile_kernel(_SOURCE, "dense_backward", dtype, dim, block_rows, has_tail, windowed)
 
 
 def _pack(t, padded):
@@ -321,8 +241,8 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, N
     """Return fp32 gradients in BSHD order, or None to use the torch path."""
     batch, length, heads, dim = q.shape
     kv_length, kv_heads = k.shape[1:3]
-    pq, pk = _padded_length(length), _padded_length(kv_length)
-    left, right, windowed = _window_bounds(length, kv_length, causal, window_size)
+    pq, pk = padded_length(length), padded_length(kv_length)
+    left, right, windowed = window_bounds(length, kv_length, causal, window_size)
     diagonal_causal = right == 0 and length == kv_length
     # Wide windows use the dense thresholds. Narrow windows skip enough
     # blocks to benefit at shorter lengths (see BENCHMARKS.md).

@@ -21,11 +21,12 @@ and skips the CUDA extension and submodules.
 ## What this is
 
 The MPS backend shares a PyTorch implementation across FA2 and FA4 in
-`flash_attn/mps/core.py`. FA2 also has a [fused Metal backward](#fused-metal-backward)
+`flash_attn/mps/core.py`. FA2 can independently select a
+[fused Metal forward](#fused-metal-forward) and [backward](#fused-metal-backward)
 for long dense sequences. Both paths accumulate in fp32 and use CPU
 references for gradient tests in `tests/mps/`.
 
-For standard masks the forward computes `out` with PyTorch SDPA and any
+For standard masks the PyTorch forward computes `out` with PyTorch SDPA and any
 requested `lse` in a separate streaming fp32 pass. The PyTorch backward
 can differentiate SDPA in query chunks using the same masks and biases as
 the forward. The online softmax implementation also handles softcap,
@@ -60,7 +61,7 @@ appears anywhere, forward or backward. Pinned by
 
 | Feature                                                                                          | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ------------------------------------------------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| forward, fp16 / bf16 / fp32                                                                      | ✅     | fp32 accumulation always; error budget ≤ the suite's own 2× in-dtype-torch bound. fp16/bf16 with mask-shaped flags (Phase 3b): SDPA `out` + streaming fp32 lse — 3-7× of raw SDPA instead of an order of magnitude off                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| forward, fp16 / bf16 / fp32 | ✅ | [Fused Metal](#fused-metal-forward) for eligible fp16/bf16 inputs. The PyTorch fallback uses SDPA and streams fp32 LSE when requested, or runs the chunked core. |
 | causal (bottom-right aligned), MHA / GQA / MQA                                                   | ✅     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | **backward / training** | 🟡 | [Fused Metal](#fused-metal-backward) on eligible dense inputs, otherwise direct SDPA or Q-chunked recomputation. The backend fills preallocated gradients in place, including the views used by packed variants. Single-key attention preserves exact zero dQ and dK. |
 | sliding window / local attention (`window_size`)                                                 | ✅     | FA2 encoding (negative = infinite) translated at the seam                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -95,6 +96,40 @@ appears anywhere, forward or backward. Pinned by
 | paged KV (`page_table`)                                                                                                                                                                       | ❌      | raises                                                                                                                                  |
 | MLA (`qv`, hdim-512 absorption), `gather_kv_indices` / top-k                                                                                                                                  | ❌      | raises                                                                                                                                  |
 | fp8                                                                                                                                                                                           | ❌      | not applicable on MPS (no fp8 torch support); dtype never reaches the backend                                                           |
+
+## Fused Metal forward
+
+The [FA2 forward kernel](../../flash_attn/mps/metal_forward.py) handles dense
+fp16 and bf16 inputs with padded head dimension 64 or 128. It supports MHA,
+GQA and MQA, including packed tensors, unequal Q and KV lengths, causal masks
+and sliding windows. ALiBi, softcap, varlen, KV cache and FA4 keep their
+existing paths.
+
+Each SIMD group processes eight queries. It visits only KV tiles intersecting
+their visible range, using the same bottom-right alignment as the backward.
+The kernel accumulates the running maximum, softmax denominator and weighted
+values in fp32. It writes the output in the input dtype and can emit fp32
+log-sum-exp (LSE) in the same pass. A fully masked row has zero output and
+FA2's positive-infinity LSE. There is no full score matrix or boolean mask.
+
+By default, **both sequences must have at least 2,048 tokens** and at least one
+of the following conditions must hold.
+
+- The window spans at most a quarter of the shorter sequence, including
+  the aligned key.
+- The right radius is zero and Q is at least twice as long as KV. This
+  lets the kernel skip a fully masked prefix.
+- The caller requests LSE at head dimension 64, or requests LSE at head
+  dimension 128 with a zero right radius and at least as many queries as keys.
+
+Causal attention sets the right radius to zero. For the public FA2 functions,
+`return_attn_probs=True` requests LSE. This can change the selected kernel
+and introduce small rounding differences. Ordinary full attention without LSE
+continues to use PyTorch SDPA. See the [M4 Max measurements](BENCHMARKS.md#fused-metal-forward).
+
+Set `FLASH_ATTENTION_MPS_METAL_FORWARD=0` to disable the kernel or `=1`
+to try it on any supported shape. If shader compilation or the SIMD layout
+check fails, FA2 uses PyTorch. The backward has its own independent switch.
 
 ## Fused Metal backward
 
@@ -172,7 +207,7 @@ row counts divisible by 64, the kernel uses 8 × 64 tiles. Other shapes use
 
 ## Performance caveats, stated plainly
 
-- **`out` rides Apple's fused SDPA wherever the flags are mask-shaped**
+- **The PyTorch forward uses SDPA for mask-shaped flags**
   (plain / causal — bottom-right via boolean mask when seqlens differ — /
   GQA / local windows / varlen-`seqused` / kv-cache leftpad, fp16/bf16).
   softcap, ALiBi-in-forward and learnable_sink change the scores or the
@@ -189,8 +224,7 @@ row counts divisible by 64, the kernel uses 8 × 64 tiles. Other shapes use
   `torch.no_grad()` went from **6.7×/5.5× of raw SDPA to 1.15×/1.04×**
   (2k/8k); decode b=32/cache-4096/hd128 from 10.4 ms to **1.8 ms**.
   Gate pinned by `tests/mps/test_fa2_seam.py::test_fa2_need_lse_gate`.
-- **When the lse IS needed, it costs one streaming fp32 pass, no longer the
-  whole forward (Phase 3b).** `lse` needs QK^T but never V; the pass
+- **The PyTorch split forward uses a separate fp32 pass for requested LSE.** `lse` needs QK^T but never V; the pass
   computes it Q-block by Q-block through PyTorch's fused fp32 softmax
   kernel (a hand-materialized broadcast `scores - max` is ~3x slower on
   MPS). Measured (M4 Max, fp16 causal): the lse-demanding forward lands
