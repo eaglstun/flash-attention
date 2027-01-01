@@ -1,6 +1,7 @@
 # FlashAttention on Apple Silicon — Benchmarks
 
-See [uniform packed batches](#uniform-packed-batches) for FA2 varlen timings,
+See [mixed-length](#mixed-length-packed-batches) and
+[uniform packed batches](#uniform-packed-batches) for FA2 varlen timings,
 [head dimension 128 tuning](#tuning-head-dimension-128) for dense Metal
 comparisons and [Phase 3d](#phase-3d--fa2-training) for earlier training results.
 
@@ -1064,4 +1065,54 @@ cross-attention training cases used Metal for both passes. The older
 ```sh
 PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform
 PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform --auto-first
+```
+
+### Mixed-length packed batches
+
+On an M4 Max, grouping four interleaved sequences of lengths 2,048, 3,072,
+2,048 and 3,072 reduced sliding-window forward and backward from **48.33 ms**
+to **6.38–6.54 ms** at head dimension 64. Each pair of matching lengths
+shared one dense call per pass. Even with 32 different lengths, running
+each sequence separately took **15.39–15.68 ms** against **52.91–53.60 ms**
+for the PyTorch driver.
+
+The public `flash_attn_varlen_func` timings include offset readback, grouping
+and restoring the original order. The setup matched the uniform benchmark
+above with PyTorch 2.16.0, FP16, eight query heads and two KV heads.
+Each cell reports median milliseconds over seven synchronized iterations
+after three warmups, with the range spanning opposite measurement orders.
+PyTorch disables both Metal switches. Auto uses the
+[per-pass selection rules](MPS_STATUS.md#mixed-length-packed-batches).
+Forward requests LSE. Training runs forward and backward without requesting LSE.
+
+| Lengths | Head dim | Mask | PyTorch fwd + LSE | Auto fwd + LSE | PyTorch train | Auto train |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Interleaved | 64 | causal | 15.95–16.56 | 4.05–4.06 | 61.76–63.63 | 21.14–23.46 |
+| Interleaved | 64 | local | 18.19–18.37 | 1.65–1.70 | 48.33 | 6.38–6.54 |
+| Cross | 64 | causal | 33.33–33.70 | 4.83–4.86 | 92.30 | 23.03–24.43 |
+| Interleaved | 128 | causal | 20.54–21.01 | 10.52–11.86 | 90.83–92.41 | 53.94–57.21 |
+| Interleaved | 128 | local | 24.71–25.70 | 3.27–3.30 | 71.13–71.76 | 15.25–15.81 |
+| Cross | 128 | causal | 46.56–47.11 | 11.77–11.81 | 138.84–140.37 | 62.78–65.99 |
+| Interleaved | 128 | full | 25.49–25.69 | 17.54–17.69 | 94.92–95.27 | 96.53–98.18 |
+| Adjacent | 64 | local | 18.49–19.27 | 1.46–1.72 | 48.28–48.91 | 6.55–6.60 |
+| 1,024 and 1,536 alternating four times | 64 | local | 10.20–10.24 | 1.71–1.78 | 27.36–28.31 | 6.68–6.70 |
+| 4 distinct, 2,048–2,981 | 64 | local | 17.18 | 1.76–1.79 | 44.44–46.10 | 6.46–6.80 |
+| 8 distinct, 179–1,013 | 64 | local | 9.79–10.02 | 1.29–1.32 | 22.77–24.48 | 4.94–5.30 |
+| 32 distinct, 257–784 | 64 | local | 20.51–21.41 | 3.08–3.13 | 52.91–53.60 | 15.39–15.68 |
+
+Local uses `window_size=(256, 63)`. Adjacent puts the two 2,048-token
+sequences first. Cross doubles the query lengths in the interleaved case
+and keeps the KV lengths unchanged. Full attention at head dimension 128
+keeps both training passes on PyTorch. Forcing both kernels in a separate
+trial increased training time from 98.21 to 112.95 ms.
+
+In a separate experiment with the group limit raised, 64 distinct lengths
+from 128 through 191 took 15.00–15.12 ms for local training versus
+14.79–15.73 ms on PyTorch. The adapter caps dispatch at 32 groups to
+bound launch overhead. Batches with many short, distinct lengths are the
+best candidates for testing a single variable-length kernel.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed --auto-first
 ```

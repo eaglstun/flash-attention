@@ -90,9 +90,11 @@ lengths like 4,097. With `causal=True`, the last query lines up with the
 last key. If there are five queries and three keys, the first two queries
 see no keys and have zero output and zero query gradient.
 
-FA2 can also use Metal for [uniform packed batches](docs/apple_silicon/MPS_STATUS.md#uniform-packed-batches).
-For example, two 2,048-token documents can share a flat tensor while each
-attends only to its own tokens. Mixed lengths keep the PyTorch path.
+FA2 also supports [mixed-length packed batches](docs/apple_silicon/MPS_STATUS.md#mixed-length-packed-batches).
+For example, documents of 2,048, 3,072, 2,048 and 3,072 tokens share a flat
+tensor. FA2 groups them by length for Metal, keeps attention within each
+document and returns results in the original order. Call
+`flash_attn_varlen_func` as usual.
 
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
 window_size=(256, 0))`. Each query can see the aligned key and up to 256
