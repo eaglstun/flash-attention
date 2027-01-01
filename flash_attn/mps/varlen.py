@@ -3,7 +3,7 @@
 One differentiable driver around the dense core
 (:func:`flash_attn.mps.core.mps_flash_attn_func`), shared by both seams:
 
-- FA2 first tries dense Metal on fully used packed length groups. It
+- FA2 first tries native or grouped Metal on fully used packed inputs. It
   reuses the parsed layout here for the PyTorch fallback in either pass.
 - the FA4 ``flash_attn.cute.interface`` seam (``fa4_backend.py``) calls it
   directly — every op here (index gather/scatter, ``F.pad``) is

@@ -3,7 +3,7 @@
 ``flash_attn/flash_attn_interface.py`` binds its entire compute backend to a single
 module named ``flash_attn_gpu`` and calls exactly five functions on it, all
 positionally: ``fwd``, ``varlen_fwd``, ``bwd``, ``varlen_bwd``, ``fwd_kvcache``.
-This module mirrors that ABI for Apple Silicon. Dense and grouped packed
+This module mirrors that ABI for Apple Silicon. Dense and packed
 attention can use fused Metal kernels. Other calls use the shared
 MPS core (``flash_attn/mps/core.py``) and the varlen driver
 (``flash_attn/mps/varlen.py``). See docs/apple_silicon/MPS_STATUS.md for the
@@ -267,6 +267,8 @@ def varlen_fwd(
                 q,
                 k,
                 v,
+                cu_seqlens_q,
+                cu_seqlens_k,
                 causal=causal,
                 softmax_scale=softmax_scale,
                 window_size=window,

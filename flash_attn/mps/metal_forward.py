@@ -1,4 +1,4 @@
-"""FA2 dense MPS forward with online fp32 softmax and optional log-sum-exp."""
+"""FA2 dense and packed MPS forward with online fp32 softmax and optional log-sum-exp."""
 
 import functools
 import os
@@ -9,46 +9,91 @@ from flash_attn.mps.metal_common import compile_kernel, pack_tiles, padded_lengt
 
 
 _SOURCE = r"""
+// Packed inputs have no padding between documents. Only the last
+// partial fragment needs lane-wise loads. Never fetch another document's
+// values, even when its attention weights would be zero.
+template<bool Transpose = false>
+inline void load_fragment(thread InputTile& tile, device const INPUT_TYPE* src,
+                          uint first, uint length, ulong stride, ulong pitch, uint lane) {
+#ifdef VARLEN
+    if (first + 8 > length) {
+        const uint r = row(lane), c = col(lane);
+        #pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+            const uint token = first + (Transpose ? c + i : r);
+            const uint channel = Transpose ? r : c + i;
+            tile.thread_elements()[i] = token < length
+                ? src[token * stride + channel] : INPUT_TYPE(0);
+        }
+        return;
+    }
+#endif
+    simdgroup_load(tile, src + first * stride, pitch, ulong2(0), Transpose);
+}
+
 // Each SIMD group processes one or two 8-row query tiles, rescaling
 // the numerator and denominator to the same running maximum.
-kernel void dense_forward(device const INPUT_TYPE* q [[buffer(0)]],
+kernel void FORWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
                           device const INPUT_TYPE* k [[buffer(1)]],
                           device const INPUT_TYPE* v [[buffer(2)]],
                           device INPUT_TYPE* out [[buffer(3)]],
                           device float* lse [[buffer(4)]],
                           constant long* args [[buffer(5)]],
                           constant float& scale [[buffer(6)]],
+#ifdef VARLEN
+                          device const int* cu_q [[buffer(7)]],
+                          device const int* cu_k [[buffer(8)]],
+#endif
                           uint2 tid [[thread_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint groups = HEAD_DIM == 128 ? 2 : 1;
     constexpr uint tiles = HEAD_DIM / 8;
     constexpr uint blocks = BLOCK_ROWS / 8;
     const uint base = tid.x / 32 * 8 * groups;
+#ifdef VARLEN
+    const uint hq = args[1], hk = args[2];
+    const uint batch = tid.y / hq, head = tid.y % hq;
+    const uint q_start = cu_q[batch], k_start = cu_k[batch];
+    const uint nq = cu_q[batch + 1] - q_start, nk = cu_k[batch + 1] - k_start;
+    if (base >= nq) return;
+    const int shift = int(nk) - int(nq);
+    const int before = min(int(args[3]), int(nk) - 1) - shift;
+    const int after = min(int(args[4]), int(nq) - 1) + shift;
+    const bool write_lse = args[5];
+    const ulong lse_start = ulong(head) * args[0] + q_start;
+    const ulong out_start = q_start;
+#else
     const uint nq = args[0], nk = args[1], hq = args[2], hk = args[3];
     if (base >= nq) return;
     const uint batch = tid.y / hq, head = tid.y % hq;
+    const ulong q_start = ulong(batch) * args[4], k_start = ulong(batch) * args[5];
+    const int before = args[6], after = args[7];
+    const bool write_lse = args[8];
+    const ulong lse_start = ulong(tid.y) * nq;
+    const ulong out_start = ulong(batch) * nq;
+#endif
     const ulong qstride = ulong(hq) * D;
-    q += (ulong(batch) * args[4] + base) * qstride + head * D;
-    // Q and output are BSHD. For D=128 each KV head is stored as contiguous
-    // 8x8 tiles. For D=64 keep the existing direct BSHD loads.
+    q += q_start * qstride + head * D;
     const uint kv_head = head / (hq / hk);
-#if HEAD_DIM == 128
+#if HEAD_DIM == 128 && !defined(VARLEN)
+    // Only dense D=128 uses prepacked contiguous KV tiles.
     const ulong kv = (ulong(batch) * hk + kv_head) * args[5] * D;
     const ulong kstride = D;
     constexpr uint step = 64, pitch = 8;
 #else
     const ulong kstride = ulong(hk) * D;
-    const ulong kv = ulong(batch) * args[5] * kstride + kv_head * D;
+    const ulong kv = k_start * kstride + kv_head * D;
     const ulong pitch = kstride;
     constexpr uint step = 8;
+#endif
+#if HEAD_DIM == 64
     InputTile queries[tiles];
     #pragma unroll
     for (uint t = 0; t < tiles; ++t)
-        simdgroup_load(queries[t], q + t * 8, qstride);
+        load_fragment(queries[t], q + t * 8, base, nq, qstride, qstride, lane);
 #endif
     k += kv;
     v += kv;
-    const int before = args[6], after = args[7];
     const uint begin = HAS_WINDOW ? uint(max(0, int(base) - before)) / B * B : 0;
     const uint end = HAS_WINDOW ? uint(clamp(int(base + 8 * groups) + after, 0, int(nk))) : nk;
     Tile acc[groups][tiles];
@@ -75,12 +120,12 @@ kernel void dense_forward(device const INPUT_TYPE* q [[buffer(0)]],
         #pragma unroll
         for (uint t = 0; t < tiles; ++t) {
             InputTile q0, q1;
-            simdgroup_load(q0, q + t * 8, qstride);
-            simdgroup_load(q1, q + 8 * qstride + t * 8, qstride);
+            load_fragment(q0, q + t * 8, base, nq, qstride, qstride, lane);
+            load_fragment(q1, q + t * 8, base + 8, nq, qstride, qstride, lane);
             #pragma unroll
             for (uint l = 0; l < blocks; ++l) {
                 InputTile keys;
-                simdgroup_load(keys, k + (j + l * 8) * kstride + t * step, pitch, ulong2(0), true);
+                load_fragment<true>(keys, k + t * step, j + l * 8, nk, kstride, pitch, lane);
                 simdgroup_multiply_accumulate(p[0][l], q0, keys, p[0][l]);
                 simdgroup_multiply_accumulate(p[1][l], q1, keys, p[1][l]);
             }
@@ -98,7 +143,7 @@ kernel void dense_forward(device const INPUT_TYPE* q [[buffer(0)]],
                 #pragma unroll
                 for (uint t = 0; t < tiles; ++t) {
                     InputTile keys;
-                    simdgroup_load(keys, k + index * kstride + t * step, pitch, ulong2(0), true);
+                    load_fragment<true>(keys, k + t * step, index, nk, kstride, pitch, lane);
                     simdgroup_multiply_accumulate(p[i][l], queries[t], keys, p[i][l]);
                 }
 #endif
@@ -134,7 +179,7 @@ kernel void dense_forward(device const INPUT_TYPE* q [[buffer(0)]],
             #pragma unroll
             for (uint l = 0; l < blocks; ++l) {
                 InputTile values;
-                simdgroup_load(values, v + (j + l * 8) * kstride + t * step, pitch);
+                load_fragment(values, v + t * step, j + l * 8, nk, kstride, pitch, lane);
                 simdgroup_multiply_accumulate(acc[0][t], p[0][l], values, acc[0][t]);
 #if HEAD_DIM == 128
                 simdgroup_multiply_accumulate(acc[1][t], p[1][l], values, acc[1][t]);
@@ -148,9 +193,9 @@ kernel void dense_forward(device const INPUT_TYPE* q [[buffer(0)]],
         const uint r = base + i * 8 + row(lane);
         if (r >= nq) continue;
         const float inv = total == 0 ? 0 : 1.0f / total;
-        if (args[8] && col(lane) == 0)
-            lse[ulong(tid.y) * nq + r] = total == 0 ? INFINITY : m[i] + log(total);
-        device INPUT_TYPE* dest = out + (ulong(batch) * nq + r) * qstride + head * D + col(lane);
+        if (write_lse && col(lane) == 0)
+            lse[lse_start + r] = total == 0 ? INFINITY : m[i] + log(total);
+        device INPUT_TYPE* dest = out + (out_start + r) * qstride + head * D + col(lane);
         #pragma unroll
         for (uint t = 0; t < tiles; ++t) {
             float2 value = pair_of(acc[i][t]) * inv;
@@ -164,13 +209,26 @@ kernel void dense_forward(device const INPUT_TYPE* q [[buffer(0)]],
 
 @functools.lru_cache(maxsize=16)
 def _kernel(dtype, dim, block_rows, tail, masked):
-    return compile_kernel(_SOURCE, "dense_forward", dtype, dim, block_rows, tail, masked)
+    source = _SOURCE.replace("FORWARD_NAME", "dense_forward")
+    return compile_kernel(source, "dense_forward", dtype, dim, block_rows, tail, masked)
+
+
+@functools.lru_cache(maxsize=4)
+def _varlen_kernel(dtype, dim):
+    source = "#define VARLEN 1\n" + _SOURCE.replace("FORWARD_NAME", "varlen_forward")
+    return compile_kernel(
+        source, "varlen_forward", dtype, dim, 64 if dim == 128 else 32, True, True
+    )
 
 
 def _pack(x, rows):
     """Keep BSHD strides for contiguous inputs and pad only the final tile."""
     if x.shape[1] != rows:
         return torch.nn.functional.pad(x, (0, 0, 0, 0, 0, rows - x.shape[1])).contiguous()
+    return _contiguous(x)
+
+
+def _contiguous(x):
     x = x.contiguous()
     return x.clone() if x.storage_offset() else x
 
@@ -236,5 +294,53 @@ def dense_forward(q, k, v, *, causal, softmax_scale, window_size, need_lse, grou
         float(softmax_scale if softmax_scale is not None else dim**-0.5),
         threads=(pq // 32 * threads_per_group, batch * heads),
         group_size=(threads_per_group, 1),
+    )
+    return out, lse if need_lse else None
+
+
+def varlen_forward(
+    q, k, v, cu_q, cu_k, max_q, max_k, *, causal, softmax_scale, window_size, need_lse
+):
+    """Run one attention dispatch for validated, fully used packed sequences."""
+    total_q, heads, dim = q.shape
+    kv_heads = k.size(1)
+    batch = cu_q.numel() - 1
+    if (
+        not heads
+        or not kv_heads
+        or heads % kv_heads
+        or k.size(-1) != dim
+        or any(t.dtype != q.dtype or t.device != q.device for t in (k, v))
+        or max(total_q, k.size(0)) > 2**31 - 1
+        or max(max_q, max_k) > (2**32 - 1) // dim
+    ):
+        return None
+    kernel = _varlen_kernel(q.dtype, dim)
+    if kernel is None:
+        return None
+    # Maxima come from validated offsets. The shader clamps the window
+    # again and applies the bottom-right shift separately per sequence.
+    left, right, _ = window_bounds(max_q, max_k, causal, window_size)
+    out = q.new_empty(q.shape)
+    lse = q.new_empty((heads, total_q) if need_lse else (1,), dtype=torch.float32)
+    offsets_q = _contiguous(cu_q.to(device=q.device, dtype=torch.int32))
+    offsets_k = (
+        offsets_q if cu_k is cu_q else _contiguous(cu_k.to(device=q.device, dtype=torch.int32))
+    )
+    # One grid row per sequence and query head. SIMD groups beyond
+    # the sequence's final query exit before loading any fragments.
+    threads = 64 if dim == 128 else 128
+    kernel(
+        _contiguous(q),
+        _contiguous(k),
+        _contiguous(v),
+        out,
+        lse,
+        [total_q, heads, kv_heads, left, right, int(need_lse)],
+        float(softmax_scale if softmax_scale is not None else dim**-0.5),
+        offsets_q,
+        offsets_k,
+        threads=(padded_length(max_q) // 32 * threads, batch * heads),
+        group_size=(threads, 1),
     )
     return out, lse if need_lse else None

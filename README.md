@@ -90,11 +90,12 @@ lengths like 4,097. With `causal=True`, the last query lines up with the
 last key. If there are five queries and three keys, the first two queries
 see no keys and have zero output and zero query gradient.
 
-FA2 also supports [mixed-length packed batches](docs/apple_silicon/MPS_STATUS.md#mixed-length-packed-batches).
-For example, documents of 2,048, 3,072, 2,048 and 3,072 tokens share a flat
-tensor. FA2 groups them by length for Metal, keeps attention within each
-document and returns results in the original order. Call
-`flash_attn_varlen_func` as usual.
+Use `flash_attn_varlen_func` for [mixed-length packed batches](docs/apple_silicon/MPS_STATUS.md#mixed-length-packed-batches).
+FA2 can process dozens of short documents in a single Metal forward call.
+Each document sees only its own tokens, and results stay in the original
+order. On an M4 Max, [causal forward for 64 documents](docs/apple_silicon/BENCHMARKS.md#native-packed-forward)
+of 128 to 191 tokens took about 1.25 ms at head dimension 64, down from
+4.5 ms. Backward still uses grouped Metal or PyTorch.
 
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
 window_size=(256, 0))`. Each query can see the aligned key and up to 256
