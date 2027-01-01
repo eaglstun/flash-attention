@@ -3,7 +3,7 @@
 One differentiable driver around the dense core
 (:func:`flash_attn.mps.core.mps_flash_attn_func`), shared by both seams:
 
-- FA2 first tries dense Metal on fully used uniform packed batches. It
+- FA2 first tries dense Metal on fully used packed length groups. It
   reuses the parsed layout here for the PyTorch fallback in either pass.
 - the FA4 ``flash_attn.cute.interface`` seam (``fa4_backend.py``) calls it
   directly — every op here (index gather/scatter, ``F.pad``) is
@@ -221,24 +221,20 @@ class VarlenLayout(NamedTuple):
     k_used: list
     k_fulls: list
 
-    def uniform_views(self, q, k, v):
-        """Return zero-copy BSHD views only for full, rectangular packed inputs."""
+    def fully_packed(self, q, k, v):
+        """All spans must be positive, unclipped and cover the entire token axis."""
         if self.batch <= 0 or q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:
-            return None
-        for x, starts, used, fulls in (
-            (q, self.q_starts, self.q_used, self.q_fulls),
-            (k, self.k_starts, self.k_used, self.k_fulls),
-        ):
-            n = fulls[0]
-            if (
-                starts[0] != 0
-                or n <= 0
-                or self.batch * n != x.shape[0]
-                or fulls.count(n) != self.batch
-                or used != fulls
-            ):
-                return None
-        return tuple(x.unflatten(0, (self.batch, -1)) for x in (q, k, v))
+            return False
+        return all(
+            starts[0] == 0
+            and starts[-1] + fulls[-1] == x.shape[0]
+            and min(fulls) > 0
+            and used == fulls
+            for x, starts, used, fulls in (
+                (q, self.q_starts, self.q_used, self.q_fulls),
+                (k, self.k_starts, self.k_used, self.k_fulls),
+            )
+        )
 
 
 def varlen_layout(q, k, cu_seqlens_q, cu_seqlens_k, seqused_q=None, seqused_k=None):

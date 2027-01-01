@@ -175,9 +175,20 @@ def _pack(x, rows):
     return x.clone() if x.storage_offset() else x
 
 
+def use_by_default(nq, nk, bounds, need_lse):
+    shorter = min(nq, nk)
+    left, right, windowed = bounds
+    # Ordinary dense SDPA is already fused. Prefer Metal when it can skip
+    # most of the keys or replace a separate normalizer pass.
+    narrow = windowed and left + 1 + right <= shorter // 4
+    causal_prefix = right == 0 and nq >= 2 * nk
+    return shorter >= 2048 and (narrow or causal_prefix or need_lse)
+
+
 @torch.no_grad()
-def dense_forward(q, k, v, *, causal, softmax_scale, window_size, need_lse):
+def dense_forward(q, k, v, *, causal, softmax_scale, window_size, need_lse, grouped=False):
     """Return (output, FA2 LSE or None), or None for the existing PyTorch path."""
+    # Mixed groups have already passed the whole-batch policy in metal_varlen.
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_FORWARD", "auto")
     if mode == "0" or q.ndim != 4 or k.ndim != 4:
         return None
@@ -195,16 +206,10 @@ def dense_forward(q, k, v, *, causal, softmax_scale, window_size, need_lse):
         or any(t.dtype != q.dtype or t.device != q.device for t in (k, v))
     ):
         return None
-    shorter = min(nq, nk)
-    if mode != "1" and shorter < 2048:
+    bounds = window_bounds(nq, nk, causal, window_size)
+    if mode != "1" and not grouped and not use_by_default(nq, nk, bounds, need_lse):
         return None
-    left, right, windowed = window_bounds(nq, nk, causal, window_size)
-    # Ordinary dense SDPA is already fused. Prefer Metal when it can skip
-    # most of the keys or replace a separate normalizer pass.
-    narrow = windowed and left + 1 + right <= shorter // 4
-    causal_prefix = right == 0 and nq >= 2 * nk
-    if mode != "1" and not (narrow or causal_prefix or need_lse):
-        return None
+    left, right, windowed = bounds
     block_rows = 64
     pq = padded_length(nq)
     pk = padded_length(nk, block_rows)

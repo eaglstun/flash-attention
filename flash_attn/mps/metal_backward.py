@@ -246,31 +246,39 @@ def _pack(t, padded):
     return x.clone() if x.storage_offset() else x
 
 
-@torch.no_grad()
-def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, None)):
-    """Return fp32 gradients in BSHD order, or None to use the torch path."""
-    batch, length, heads, dim = q.shape
-    kv_length, kv_heads = k.shape[1:3]
-    block_rows = _block_rows(dim)
-    pq, pk = padded_length(length, block_rows), padded_length(kv_length, block_rows)
-    left, right, windowed = window_bounds(length, kv_length, causal, window_size)
+def use_by_default(length, kv_length, dim, bounds):
+    left, right, windowed = bounds
     diagonal_causal = right == 0 and length == kv_length
     # Wide windows use the dense thresholds. Narrow windows skip enough
     # blocks to benefit at shorter lengths (see BENCHMARKS.md).
     shorter = min(length, kv_length)
     if windowed and left + right + 1 <= shorter // 2:
-        use_by_default = shorter >= 1024
-    elif length != kv_length:
+        return shorter >= 1024
+    if length != kv_length:
         # With a long causal prefix the 128-wide kernel can skip at least
         # half of the query rows, even without a local window.
         causal_prefix = right == 0 and length >= 2 * kv_length
-        use_by_default = shorter >= 2048 and (dim == 64 or causal_prefix)
-    else:
-        use_by_default = length >= 2048 if diagonal_causal else dim == 64 and length >= 4096
+        return shorter >= 2048 and (dim == 64 or causal_prefix)
+    return length >= 2048 if diagonal_causal else dim == 64 and length >= 4096
+
+
+@torch.no_grad()
+def dense_backward(
+    dout, q, k, v, *, causal, softmax_scale, window_size=(None, None), grouped=False
+):
+    """Return fp32 gradients in BSHD order, or None to use the torch path."""
+    batch, length, heads, dim = q.shape
+    kv_length, kv_heads = k.shape[1:3]
+    block_rows = _block_rows(dim)
+    pq, pk = padded_length(length, block_rows), padded_length(kv_length, block_rows)
+    bounds = window_bounds(length, kv_length, causal, window_size)
+    left, right, windowed = bounds
+    diagonal_causal = right == 0 and length == kv_length
+    # Mixed groups have already passed the whole-batch policy in metal_varlen.
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
     if (
         mode == "0"
-        or (mode != "1" and not use_by_default)
+        or (mode != "1" and not grouped and not use_by_default(length, kv_length, dim, bounds))
         or q.device.type != "mps"
         or q.dtype not in (torch.float16, torch.bfloat16)
         or dim not in (64, 128)

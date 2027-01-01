@@ -10,7 +10,7 @@ from flash_attn import (
     flash_attn_varlen_qkvpacked_func,
 )
 from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_attn_varlen_forward
-from flash_attn.mps import metal_backward, metal_forward, varlen
+from flash_attn.mps import metal_backward, metal_forward, metal_varlen, varlen
 
 if not torch.backends.mps.is_available():
     pytest.skip("MPS not available", allow_module_level=True)
@@ -163,7 +163,11 @@ def forbid_dense(monkeypatch):
         ((32, 32), (32, 32), "alibi"),
     ],
 )
-def test_fallback(forbid_dense, ql, kl, bias):
+def test_fallback(forbid_dense, monkeypatch, ql, kl, bias):
+    if min(*ql, *kl) and bias is None:
+        # Tiny mixed inputs are eligible only when explicitly forced.
+        monkeypatch.setenv(FORWARD, "auto")
+        monkeypatch.setenv(BACKWARD, "auto")
     q, k, v = [
         torch.randn(64, 2, 64, device="mps", dtype=torch.float16, requires_grad=True)
         for _ in range(3)
@@ -197,11 +201,14 @@ def test_uniform_views_and_coverage():
     src = torch.empty(96, 3, 2, 64)
     q, k, v = src.unbind(1)
     cu = torch.tensor([0, 32, 64, 96])
-    views = varlen.varlen_layout(q, k, cu, cu).uniform_views(q, k, v)
+    layout = varlen.varlen_layout(q, k, cu, cu)
+    assert layout.fully_packed(q, k, v)
+    [(qs, ks)] = metal_varlen._group_spans(layout)
+    views = qs.gather(q), ks.gather(k), ks.gather(v)
     for dense, packed in zip(views, (q, k, v)):
         assert dense.shape == (3, 32, 2, 64) and dense.data_ptr() == packed.data_ptr()
     for bad in (torch.tensor([1, 33, 65, 97]), torch.tensor([0, 31, 62, 93])):
-        assert varlen.varlen_layout(q, k, cu, bad).uniform_views(q, k, v) is None
+        assert not varlen.varlen_layout(q, k, cu, bad).fully_packed(q, k, v)
     with pytest.raises(ValueError, match="covers"):
         varlen.varlen_layout(q, k, cu[:-1], cu[:-1])
 

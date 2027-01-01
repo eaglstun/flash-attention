@@ -63,13 +63,13 @@ appears anywhere, forward or backward. Pinned by
 | ------------------------------------------------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | forward, fp16 / bf16 / fp32 | ✅ | [Fused Metal](#fused-metal-forward) for eligible fp16/bf16 inputs. The PyTorch fallback uses SDPA and streams fp32 LSE when requested, or runs the chunked core. |
 | causal (bottom-right aligned), MHA / GQA / MQA                                                   | ✅     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| **backward / training** | 🟡 | [Fused Metal](#fused-metal-backward) on eligible dense and uniform packed inputs, otherwise direct SDPA or Q-chunked recomputation. The backend fills preallocated gradients in place, including the views used by packed variants. Single-key attention preserves exact zero dQ and dK. |
+| **backward / training** | 🟡 | [Fused Metal](#fused-metal-backward) on eligible dense and packed inputs, otherwise direct SDPA or Q-chunked recomputation. The backend fills preallocated gradients in place, including the views used by packed variants. Single-key attention preserves exact zero dQ and dK. |
 | sliding window / local attention (`window_size`)                                                 | ✅     | FA2 encoding (negative = infinite) translated at the seam                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | softcap                                                                                          | ✅     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ALiBi (`alibi_slopes`, `(h,)` or `(b, h)`)                                                       | ✅     | for causal ALiBi the CUDA kernel uses a row-shifted bias; output and gradients are identical, `lse` differs by a per-row constant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | custom `softmax_scale`                                                                           | ✅     |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | head dims: anything ≥ 1 that fits memory                                                         | ✅     | no multiple-of-8 kernel constraint (the interface still pads to 8 before calling; harmless)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| **varlen** (`flash_attn_varlen_func`, `…_qkvpacked_func`, `…_kvpacked_func`) | 🟡 | [Uniform packed batches](#uniform-packed-batches) can use Metal in both passes. The PyTorch fallback supports `seqused_k` and chooses between a padded batch and a per-sequence loop. FP16/BF16 training skips the separate normalizer pass unless `return_attn_probs=True`. |
+| **varlen** (`flash_attn_varlen_func`, `…_qkvpacked_func`, `…_kvpacked_func`) | 🟡 | [Uniform](#uniform-packed-batches) and [mixed-length batches](#mixed-length-packed-batches) can use Metal in both passes. The PyTorch fallback supports `seqused_k` and chooses between a padded batch and a per-sequence loop. FP16/BF16 training skips the separate normalizer pass unless `return_attn_probs=True`. |
 | `flash_attn_with_kvcache` (append + attend, `cache_seqlens`, `cache_batch_idx`, `cache_leftpad`) | 🟡     | in-place cache append matches CUDA (vectorized `index_put_`); attention is **one batched call** with per-batch `cache_seqlens`/`cache_leftpad` tail/head masking (Phase 3a — was a per-batch Python loop; 7.7x faster at decode shapes; ragged lengths are faster still). No backward (same as CUDA). Phase 3b: masked-SDPA `out` + streaming fp32 lse. Phase 3c: the lse pass is skipped unless `return_softmax_lse=True` (there is no backward here, so nothing else can read it) — decode b=32/cache-4096/hd128 runs at 1.9 ms uniform / 0.9 ms ragged (was 3.7/4.1 ms in 3b, 6.4 in 3a, 52.4 in Phase 2; raw batched-SDPA bound 0.5 ms)                                        |
 | `deterministic`, `num_splits`, `zero_tensors`                                                    | ✅     | accepted and **ignored** — perf/legacy knobs, not semantics. (The math here is deterministic anyway.)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | **dropout (`dropout_p > 0`)**                                                                    | ❌     | raises. FA2's dropout mask comes from the CUDA Philox RNG _inside_ the kernel and is reproduced from `rng_state` in the backward. That RNG cannot be bit-matched on MPS, and a torch-side mask that can't be reproduced exactly in the recompute-based backward would produce **silently wrong gradients** — the exact failure mode this port exists to prevent. Set `dropout_p=0.0`                                                                                                                                                                                                                                                                                               |
@@ -114,17 +114,45 @@ settings apply. When requested, log-sum-exp returns in packed shape
 `(nheads, total_q)`. Backward writes into the original gradient buffers,
 including the strided views used by the KV-packed and QKV-packed APIs.
 
-Mixed lengths, empty sequences, keys shortened by `seqused_k`, ALiBi and
-softcap use the PyTorch driver. FA4 continues to use that driver for all
-packed inputs. See the [packed benchmarks](BENCHMARKS.md#uniform-packed-batches).
+See the [uniform packed benchmarks](BENCHMARKS.md#uniform-packed-batches).
+
+## Mixed-length packed batches
+
+For all three FA2 varlen APIs, [the packed Metal adapter](../../flash_attn/mps/metal_varlen.py)
+groups sequences by the exact pair `(query length, KV length)`. For example,
+Q lengths `[71, 71, 71, 71]` and KV lengths `[49, 83, 49, 83]` produce two
+groups. The first and third sequences share a launch, each with its own
+attention matrix and bottom-right mask alignment. Adjacent members of a
+group use views. Interleaved members are gathered. Output, log-sum-exp and
+gradients go back to their original token positions.
+
+FA2 chooses forward and backward independently. Every group must qualify
+for a pass. Uniform inputs keep the dense thresholds. Mixed inputs also
+qualify for both passes when Q and KV lengths match within a group and
+either of these conditions holds for that group.
+
+- The length is 128 through 1,024 tokens.
+- The length is 1,025 through 2,047 tokens and the local window covers at
+  most 512 positions, including the aligned key.
+
+Other groups use the dense thresholds for that pass. The same Metal
+environment switches apply. Setting a switch to `1` bypasses the performance
+thresholds. The limit of 32 distinct length pairs still applies.
+
+The offsets must start at zero, cover the full token buffers and have
+positive increments. Empty sequences, keys clipped by `seqused_k`, ALiBi,
+softcap and batches above the group limit use the PyTorch driver.
+If a kernel is unavailable for any group, PyTorch recomputes the whole
+pass. FA4 continues to use PyTorch for packed inputs.
+See the [mixed-length benchmarks](BENCHMARKS.md#mixed-length-packed-batches).
 
 ## Fused Metal forward
 
 The [FA2 forward kernel](../../flash_attn/mps/metal_forward.py) handles dense
 fp16 and bf16 inputs with padded head dimension 64 or 128. It supports MHA,
 GQA and MQA, including packed tensors, unequal Q and KV lengths, causal masks
-and sliding windows. ALiBi, softcap, mixed lengths, KV cache and FA4
-keep their existing paths.
+and sliding windows. ALiBi, softcap, KV cache and FA4 keep their
+existing paths.
 
 At head dimension 64 each SIMD group processes eight queries. At dimension
 128 it processes sixteen, sharing each loaded key and value across two
@@ -163,8 +191,7 @@ fp16 and bf16 multi-head, grouped-query (GQA) and multi-query (MQA) attention.
 Q and the output gradient must match. K and V must match each other and
 share Q's batch size, head dimension, dtype and device. The number of KV
 heads must divide the query head count. Q and KV can have any positive
-lengths. ALiBi, softcap, mixed lengths and FA4 use
-their existing implementations.
+lengths. ALiBi, softcap and FA4 use their existing implementations.
 
 For **cross-attention**, the last query aligns with the last key. Query
 `i` aligns with key `c = i + kv_length - q_length` before any padding.
