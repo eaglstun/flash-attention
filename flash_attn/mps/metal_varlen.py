@@ -1,4 +1,4 @@
-"""Adapt FA2 packed sequences to the dense Metal kernels on MPS."""
+"""Select native packed or grouped dense Metal kernels for FA2 on MPS."""
 
 import os
 from typing import NamedTuple
@@ -66,18 +66,28 @@ def _group_spans(layout):
     return pairs.values()
 
 
-def _groups(layout, q, k, v, *, causal, window_size, backward, need_lse=False):
+def _can_pack(layout, q, k, v, mode):
+    return (
+        mode != "0"
+        and q.device.type == "mps"
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.size(-1) in (64, 128)
+        and layout.fully_packed(q, k, v)
+    )
+
+
+def _prefer_native(layout, need_lse, max_q, max_k):
+    # Per-shape launches dominate many short sequences. With LSE the
+    # PyTorch fallback above the group limit also pays for normalization.
+    longest = max(max_q, max_k)
+    if layout.batch < 8 or longest > (1024 if need_lse else 256):
+        return False
+    count = len(set(zip(layout.q_fulls, layout.k_fulls)))
+    return count >= 8 if longest <= 256 else count > _MAX_GROUPS
+
+
+def _groups(layout, q, mode, *, causal, window_size, backward, need_lse=False):
     """Check the whole pass before gathering inputs or launching any group."""
-    flag = "FLASH_ATTENTION_MPS_METAL_BACKWARD" if backward else "FLASH_ATTENTION_MPS_METAL_FORWARD"
-    mode = os.getenv(flag, "auto")
-    if (
-        mode == "0"
-        or q.device.type != "mps"
-        or q.dtype not in (torch.float16, torch.bfloat16)
-        or q.size(-1) not in (64, 128)
-        or not layout.fully_packed(q, k, v)
-    ):
-        return None
     groups = _group_spans(layout)
     if not groups or mode == "1" or len(groups) == 1:
         # Uniform batches still use the dense kernel's own selection.
@@ -98,9 +108,32 @@ def _groups(layout, q, k, v, *, causal, window_size, backward, need_lse=False):
     return groups
 
 
-def packed_forward(layout, q, k, v, *, causal, softmax_scale, window_size, need_lse):
+def packed_forward(layout, q, k, v, cu_q, cu_k, *, causal, softmax_scale, window_size, need_lse):
+    mode = os.getenv("FLASH_ATTENTION_MPS_METAL_FORWARD", "auto")
+    if not _can_pack(layout, q, k, v, mode):
+        return None
+    native = os.getenv("FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD", "auto")
+    if native != "0":
+        max_q, max_k = max(layout.q_fulls), max(layout.k_fulls)
+        if native == "1" or _prefer_native(layout, need_lse, max_q, max_k):
+            result = metal_forward.varlen_forward(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                max_q,
+                max_k,
+                causal=causal,
+                softmax_scale=softmax_scale,
+                window_size=window_size,
+                need_lse=need_lse,
+            )
+            if result is not None:
+                return result
+
     groups = _groups(
-        layout, q, k, v, causal=causal, window_size=window_size, backward=False, need_lse=need_lse
+        layout, q, mode, causal=causal, window_size=window_size, backward=False, need_lse=need_lse
     )
     if not groups:
         return None
@@ -133,7 +166,10 @@ def packed_forward(layout, q, k, v, *, causal, softmax_scale, window_size, need_
 
 @torch.no_grad()
 def packed_backward(layout, dout, q, k, v, destinations, *, causal, softmax_scale, window_size):
-    groups = _groups(layout, q, k, v, causal=causal, window_size=window_size, backward=True)
+    mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
+    if not _can_pack(layout, q, k, v, mode):
+        return False
+    groups = _groups(layout, q, mode, causal=causal, window_size=window_size, backward=True)
     if not groups:
         return False
     for qs, ks in groups:

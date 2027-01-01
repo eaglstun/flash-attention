@@ -118,33 +118,60 @@ See the [uniform packed benchmarks](BENCHMARKS.md#uniform-packed-batches).
 
 ## Mixed-length packed batches
 
-For all three FA2 varlen APIs, [the packed Metal adapter](../../flash_attn/mps/metal_varlen.py)
-groups sequences by the exact pair `(query length, KV length)`. For example,
-Q lengths `[71, 71, 71, 71]` and KV lengths `[49, 83, 49, 83]` produce two
-groups. The first and third sequences share a launch, each with its own
-attention matrix and bottom-right mask alignment. Adjacent members of a
-group use views. Interleaved members are gathered. Output, log-sum-exp and
-gradients go back to their original token positions.
+All three FA2 varlen APIs choose forward and backward independently. For
+Metal, cumulative offsets must start at zero, cover the entire token buffer
+and have positive increments. Empty sequences, keys clipped by `seqused_k`,
+ALiBi and softcap use the PyTorch driver. FA4 continues to use PyTorch for
+packed inputs.
 
-FA2 chooses forward and backward independently. Every group must qualify
-for a pass. Uniform inputs keep the dense thresholds. Mixed inputs also
-qualify for both passes when Q and KV lengths match within a group and
-either of these conditions holds for that group.
+### Native packed forward
+
+The [packed forward kernel](../../flash_attn/mps/metal_forward.py) reads
+`cu_seqlens_q` and `cu_seqlens_k` on the GPU. One attention dispatch handles
+all sequences, including batches with more than 32 distinct length pairs.
+Each grid row covers one sequence and query head. It computes the causal
+or window alignment from that sequence's Q and KV lengths. Partial tiles
+load only valid tokens and zero-fill the rest. The kernel writes output
+and optional log-sum-exp directly in packed order.
+
+The host still reads offsets once per distinct vector for validation and
+dispatch. Strided inputs may require contiguous copies. FP16 and BF16 with
+padded head dimensions 64 and 128 follow these [measured defaults](BENCHMARKS.md#native-packed-forward).
+Lengths are actual maxima across both Q and KV.
+
+| Longest sequence | Distinct (Q length, KV length) pairs | Native forward |
+| --- | --- | --- |
+| Up to 256 tokens | At least 8 | With or without LSE |
+| 257 to 1,024 tokens | At least 33 | Only when requesting LSE |
+
+Set `FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD=0` to skip the native kernel
+or `=1` to try it on supported packed inputs regardless of length. The
+default is `auto`. The global `FLASH_ATTENTION_MPS_METAL_FORWARD=0` disables
+both native and grouped Metal forward. If the native kernel is unavailable
+or the batch falls outside its thresholds, FA2 tries the grouped path.
+
+### Grouped forward and backward
+
+[The grouped adapter](../../flash_attn/mps/metal_varlen.py) collects
+sequences by the pair `(query length, KV length)`. For example, Q lengths
+`[71, 71, 71, 71]` and KV lengths `[49, 83, 49, 83]` form two groups.
+The first and third sequences share a launch, each with its own mask.
+Adjacent members use views. Interleaved members are gathered. Output,
+log-sum-exp and gradients go back to their original token positions.
+
+Every group must qualify for a pass. Uniform inputs keep the dense
+thresholds. Mixed inputs also qualify for both passes when Q and KV
+lengths match within a group and either of these conditions holds.
 
 - The length is 128 through 1,024 tokens.
 - The length is 1,025 through 2,047 tokens and the local window covers at
   most 512 positions, including the aligned key.
 
-Other groups use the dense thresholds for that pass. The same Metal
-environment switches apply. Setting a switch to `1` bypasses the performance
-thresholds. The limit of 32 distinct length pairs still applies.
-
-The offsets must start at zero, cover the full token buffers and have
-positive increments. Empty sequences, keys clipped by `seqused_k`, ALiBi,
-softcap and batches above the group limit use the PyTorch driver.
-If a kernel is unavailable for any group, PyTorch recomputes the whole
-pass. FA4 continues to use PyTorch for packed inputs.
-See the [mixed-length benchmarks](BENCHMARKS.md#mixed-length-packed-batches).
+Other groups use the dense thresholds for that pass. Setting its Metal
+switch to `1` bypasses those performance thresholds. Grouped dispatch is
+limited to 32 distinct length pairs. Above that limit, **backward uses
+PyTorch** even when native forward runs. If any group cannot run, PyTorch
+recomputes the whole pass. See the [grouped benchmarks](BENCHMARKS.md#mixed-length-packed-batches).
 
 ## Fused Metal forward
 
@@ -156,17 +183,19 @@ existing paths.
 
 At head dimension 64 each SIMD group processes eight queries. At dimension
 128 it processes sixteen, sharing each loaded key and value across two
-eight-row query tiles. K and V are packed into contiguous 8 × 8 tiles
-internally. Callers keep the same tensor layout. Each group visits only KV
-tiles intersecting its visible range, using the same bottom-right alignment
-as the backward.
+eight-row query tiles. At this dimension the dense kernel packs K and V
+into contiguous 8 × 8 tiles. Native packed forward reads KV directly.
+Callers keep the same tensor layout. Each group visits only KV tiles
+intersecting its visible range, using the same bottom-right alignment as
+the backward.
+
 The kernel accumulates the running maximum, softmax denominator and weighted
 values in fp32. It writes the output in the input dtype and can emit fp32
 log-sum-exp (LSE) in the same pass. A fully masked row has zero output and
 FA2's positive-infinity LSE. There is no full score matrix or boolean mask.
 
-By default, **both sequences must have at least 2,048 tokens** and at least one
-of the following conditions must hold.
+By default, dense forward requires **at least 2,048 tokens on each side**
+and at least one of the following conditions.
 
 - The window spans at most a quarter of the shorter sequence, including
   the aligned key.
@@ -176,7 +205,7 @@ of the following conditions must hold.
 
 Causal attention sets the right radius to zero. For the public FA2 functions,
 `return_attn_probs=True` requests LSE. This can change the selected kernel
-and introduce small rounding differences. Ordinary full attention without LSE
+and introduce small rounding differences. Full dense attention without LSE
 continues to use PyTorch SDPA. See the [initial forward measurements](BENCHMARKS.md#fused-metal-forward)
 and the [head dimension 128 update](BENCHMARKS.md#tuning-head-dimension-128).
 

@@ -1,6 +1,6 @@
 # FlashAttention on Apple Silicon — Benchmarks
 
-See [mixed-length](#mixed-length-packed-batches) and
+See [native packed forward](#native-packed-forward), [grouped](#mixed-length-packed-batches) and
 [uniform packed batches](#uniform-packed-batches) for FA2 varlen timings,
 [head dimension 128 tuning](#tuning-head-dimension-128) for dense Metal
 comparisons and [Phase 3d](#phase-3d--fa2-training) for earlier training results.
@@ -1108,11 +1108,54 @@ trial increased training time from 98.21 to 112.95 ms.
 
 In a separate experiment with the group limit raised, 64 distinct lengths
 from 128 through 191 took 15.00–15.12 ms for local training versus
-14.79–15.73 ms on PyTorch. The adapter caps dispatch at 32 groups to
-bound launch overhead. Batches with many short, distinct lengths are the
-best candidates for testing a single variable-length kernel.
+14.79–15.73 ms on PyTorch. The grouped adapter caps dispatch at 32 groups to
+bound launch overhead. The [native packed forward](#native-packed-forward)
+below handles many short, distinct lengths in one attention dispatch.
 
 ```sh
 PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed
 PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed --auto-first
+```
+
+### Native packed forward
+
+On an M4 Max, causal forward for 64 sequences of 128 through 191 tokens
+at head dimension 64 fell from **4.42–4.58 ms to 1.23–1.26 ms**. With
+16 sequences of 128 through 143 tokens, the new kernel replaced 16 grouped
+calls and reduced forward time from **1.02–1.09 ms to 0.64–0.71 ms**.
+
+These are **forward-only** timings of `flash_attn_varlen_func`, including
+offset readback and dispatch. PyTorch 2.16.0, FP16, eight query heads, two
+KV heads. Each row uses one sequence per integer length in the range.
+Cross-attention reverses the KV lengths. Local uses `window_size=(256, 63)`.
+Each cell gives the range of two medians in milliseconds, with seven
+synchronized calls after three warmups in each measurement order.
+
+| Head dim | Q lengths | Mask | LSE | PyTorch | Previous | Native auto |
+| ---: | --- | --- | --- | ---: | ---: | ---: |
+| 64 | 1–64 | Full | No | 2.71–2.76 | 2.64–2.85 | 0.61–1.21 |
+| 64 | 128–143 | Causal | No | 1.03–1.08 | 1.02–1.09 | 0.64–0.71 |
+| 64 | 128–191 | Causal | No | 4.37–4.56 | 4.42–4.58 | 1.23–1.26 |
+| 64 | 128–191 | Local | Yes | 6.17–6.23 | 6.08–6.14 | 1.52–1.60 |
+| 64 | 128–191 | Causal cross | Yes | 5.98–6.11 | 6.15–6.20 | 1.24–1.30 |
+| 64 | 400–463 | Local | Yes | 19.37–19.60 | 19.35–19.53 | 4.64–4.76 |
+| 128 | 1–64 | Full | No | 2.70–3.39 | 2.67–3.44 | 0.58–1.15 |
+| 128 | 128–143 | Causal | No | 1.37–1.49 | 2.06–2.08 | 0.91–0.92 |
+| 128 | 128–191 | Causal | No | 6.85–6.99 | 6.85–6.87 | 2.03–2.07 |
+| 128 | 128–191 | Local | Yes | 9.19–9.22 | 9.10–9.16 | 2.50–2.87 |
+| 128 | 128–191 | Causal cross | Yes | 9.06–9.48 | 9.10–9.45 | 2.11–2.17 |
+| 128 | 400–463 | Local | Yes | 28.71–31.23 | 28.36–28.53 | 8.58–8.77 |
+
+PyTorch disables both Metal forward paths. Previous disables only the
+native kernel, so the 16-sequence cases use grouped Metal and the
+64-sequence cases use PyTorch. Native auto uses the
+[default policy](MPS_STATUS.md#native-packed-forward). For longer inputs
+without LSE, SDPA can be faster. In an exploratory run for 64 distinct
+lengths from 400 to 463 at head dimension 128, forcing native full
+attention took 13.11 ms compared with 7.84 ms for PyTorch. Those shapes
+stay on the existing path.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native --auto-first
 ```

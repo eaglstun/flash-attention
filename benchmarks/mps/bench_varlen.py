@@ -12,6 +12,7 @@ Usage:
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform # packed FA2 training
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform --auto-first
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed  # grouped and irregular FA2
+    PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native # packed forward, add --auto-first to reverse
 """
 
 import os
@@ -247,35 +248,39 @@ def packed_cases(mixed):
             yield 64, lengths, lengths, False, (256, 63)
 
 
+def packed_inputs(dim, qlens, klens, causal, window, training):
+    torch.manual_seed(15)
+    inputs = [
+        torch.randn(sum(lengths), h, dim, dtype=torch.float16, device="mps", requires_grad=training)
+        for lengths, h in ((qlens, 8), (klens, 2), (klens, 2))
+    ]
+    cu_q, cu_k = [
+        torch.tensor([0, *lengths], device="mps", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        for lengths in (qlens, klens)
+    ]
+
+    def forward(lse=False):
+        return flash_attn_varlen_func(
+            *inputs,
+            cu_q,
+            cu_k,
+            max(qlens),
+            max(klens),
+            causal=causal,
+            window_size=window,
+            return_attn_probs=lse,
+        )
+
+    return inputs, forward
+
+
 def packed_bench(mixed, auto_first=False):
     """Time the public packed API with dense Metal disabled and automatic."""
     print(f"PyTorch {torch.__version__}, fp16, 8 query heads, 2 KV heads")
     modes = ("auto", "0") if auto_first else ("0", "auto")
     for dim, qlens, klens, causal, window in packed_cases(mixed):
-        torch.manual_seed(15)
-        inputs = [
-            torch.randn(sum(lengths), h, dim, dtype=torch.float16, device="mps", requires_grad=True)
-            for lengths, h in ((qlens, 8), (klens, 2), (klens, 2))
-        ]
-        cu_q, cu_k = [
-            torch.tensor([0, *lengths], device="mps", dtype=torch.int32).cumsum(
-                0, dtype=torch.int32
-            )
-            for lengths in (qlens, klens)
-        ]
+        inputs, forward = packed_inputs(dim, qlens, klens, causal, window, training=True)
         grad = torch.randn_like(inputs[0])
-
-        def forward(lse=False):
-            return flash_attn_varlen_func(
-                *inputs,
-                cu_q,
-                cu_k,
-                max(qlens),
-                max(klens),
-                causal=causal,
-                window_size=window,
-                return_attn_probs=lse,
-            )
 
         def train():
             return torch.autograd.grad(forward(), inputs, grad)
@@ -286,15 +291,48 @@ def packed_bench(mixed, auto_first=False):
                 os.environ,
                 FLASH_ATTENTION_MPS_METAL_FORWARD=mode,
                 FLASH_ATTENTION_MPS_METAL_BACKWARD=mode,
+                FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD="auto",
             ):
                 label = "automatic" if mode == "auto" else "PyTorch"
                 bench(f"{label} forward with LSE", lambda: forward(True), iters=7)
                 bench(f"{label} forward + backward", train, iters=7)
 
 
+def native_bench(auto_first=False):
+    """Compare packed forward against the previous grouped policy and PyTorch."""
+    print(f"PyTorch {torch.__version__}, fp16, 8 query heads, 2 KV heads")
+    modes = [("PyTorch", "0", "0"), ("previous", "auto", "0"), ("automatic", "auto", "auto")]
+    if auto_first:
+        modes.reverse()
+    for dim in (64, 128):
+        short = list(range(128, 192))
+        for qlens, klens, causal, window, lse in (
+            (list(range(1, 65)), list(range(1, 65)), False, (-1, -1), False),
+            (short[:16], short[:16], True, (-1, -1), False),
+            (short, short, True, (-1, -1), False),
+            (short, short, False, (256, 63), True),
+            (short, short[::-1], True, (-1, -1), True),
+            (list(range(400, 464)), list(range(400, 464)), False, (256, 63), True),
+        ):
+            _, forward = packed_inputs(dim, qlens, klens, causal, window, training=False)
+            print(
+                f"dim={dim} Q={qlens[0]}..{qlens[-1]} KV={klens[0]}..{klens[-1]} "
+                f"causal={causal} window={window} LSE={lse}"
+            )
+            for label, metal, native in modes:
+                with patch.dict(
+                    os.environ,
+                    FLASH_ATTENTION_MPS_METAL_FORWARD=metal,
+                    FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD=native,
+                ):
+                    bench(label, lambda: forward(lse), iters=7)
+
+
 if __name__ == "__main__":
     sync()
-    if "--uniform" in sys.argv or "--mixed" in sys.argv:
+    if "--native" in sys.argv:
+        native_bench(auto_first="--auto-first" in sys.argv)
+    elif "--uniform" in sys.argv or "--mixed" in sys.argv:
         packed_bench(mixed="--mixed" in sys.argv, auto_first="--auto-first" in sys.argv)
     elif "--skew" in sys.argv:
         skew_bench()

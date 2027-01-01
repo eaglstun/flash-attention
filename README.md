@@ -1,10 +1,39 @@
 # FlashAttention for Apple Silicon
 
-**Run and train transformer models on your Mac using the FlashAttention-2
-and FlashAttention-4 Python APIs.** This fork of
-[Dao-AILab/flash-attention](https://github.com/Dao-AILab/flash-attention)
-adds support for the GPU in your Mac through PyTorch’s Metal Performance
-Shaders (MPS) backend.
+## Why this fork exists
+
+**Run and train transformer models on your Mac with the FlashAttention-2
+and FlashAttention-4 Python APIs.**
+
+A model that imports `flash_attn` may expect CUDA. Your Mac’s GPU speaks
+Metal. This fork of [Dao-AILab’s FlashAttention](https://github.com/Dao-AILab/flash-attention)
+connects those familiar Python calls to Apple’s GPU through PyTorch’s
+Metal Performance Shaders (MPS) backend. Put your tensors on `"mps"` and
+keep calling `flash_attn_func(q, k, v)`.
+
+### What changed
+
+- **Mac installation.** With MPS-enabled PyTorch, this fork skips the
+  CUDA build. You don’t need the NVIDIA toolkit.
+- **Inference and training.** Both APIs compute attention and gradients on
+  MPS. FlashAttention-2 can select fused Metal kernels independently for
+  the forward and backward passes. Other supported cases use PyTorch.
+- **Attention options.** The Mac backend handles causal masks, sliding
+  windows, grouped-query and multi-query attention, and cross-attention
+  with different query and key lengths.
+- **Mixed-length documents.** FlashAttention-2 can process dozens of short
+  documents in [one Metal forward pass](docs/apple_silicon/MPS_STATUS.md#native-packed-forward).
+  Each document sees only its own tokens. (Pack a cookbook with a
+  detective novel and the detective still can’t see the recipe.)
+
+☞ **[Start here on a Mac](#apple-silicon-metalmps-support).** Install from
+this checkout to get the Mac backend. The rest of your model still needs
+to support MPS. Check the [feature matrix](docs/apple_silicon/MPS_STATUS.md)
+for limits such as dropout and paged KV caches.
+
+[Mac benchmarks](docs/apple_silicon/BENCHMARKS.md) ·
+[CUDA and ROCm](#installation-and-features) ·
+[Original papers](#original-papers)
 
 ## What does FlashAttention do?
 
@@ -15,22 +44,6 @@ That's for one attention head. (Heads tend to travel in packs.)
 FlashAttention computes exact attention in small blocks, keeping a running
 result as it goes. That saves the GPU from writing out the whole table and
 reading it back.
-
-## Why fork it?
-
-A model that imports `flash_attn` often expects a CUDA GPU. Your Mac speaks
-Metal. This fork lets you keep familiar calls like `flash_attn_func(q, k, v)`
-when your tensors live on `"mps"`. It handles both the forward pass for
-inference and the backward pass that computes gradients for training.
-
-The rest of your model still needs to support MPS. Check the
-[feature matrix](docs/apple_silicon/MPS_STATUS.md) for limits such as dropout
-and paged KV caches.
-
-[Mac quick start](#apple-silicon-metalmps-support) ·
-[Mac benchmarks](docs/apple_silicon/BENCHMARKS.md) ·
-[CUDA and ROCm](#installation-and-features) ·
-[Original papers](#original-papers)
 
 ## Apple Silicon (Metal/MPS) Support
 
@@ -90,11 +103,12 @@ lengths like 4,097. With `causal=True`, the last query lines up with the
 last key. If there are five queries and three keys, the first two queries
 see no keys and have zero output and zero query gradient.
 
-FA2 also supports [mixed-length packed batches](docs/apple_silicon/MPS_STATUS.md#mixed-length-packed-batches).
-For example, documents of 2,048, 3,072, 2,048 and 3,072 tokens share a flat
-tensor. FA2 groups them by length for Metal, keeps attention within each
-document and returns results in the original order. Call
-`flash_attn_varlen_func` as usual.
+Use `flash_attn_varlen_func` for [mixed-length packed batches](docs/apple_silicon/MPS_STATUS.md#mixed-length-packed-batches).
+FA2 can process dozens of short documents in a single Metal forward call.
+Each document sees only its own tokens, and results stay in the original
+order. On an M4 Max, [causal forward for 64 documents](docs/apple_silicon/BENCHMARKS.md#native-packed-forward)
+of 128 to 191 tokens took about 1.25 ms at head dimension 64, down from
+4.5 ms. Backward still uses grouped Metal or PyTorch.
 
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
 window_size=(256, 0))`. Each query can see the aligned key and up to 256
