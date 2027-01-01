@@ -296,6 +296,8 @@ def test_partial_tile_default(monkeypatch, dim, length, causal):
         (128, 1024, 2049, False, (13, 32), 63),
         (64, 2049, 1024, True, (65, 7), 1061),
         (64, 4096, 2049, True, (-1, -1), 2091),
+        (128, 4096, 2048, True, (-1, -1), 2091),
+        (128, 4099, 2049, False, (-1, 0), 2091),
         (64, 2048, 4097, False, (-1, -1), 0),
     ],
 )
@@ -372,7 +374,9 @@ def test_fallback(monkeypatch):
     check(4097, dim=128)
     check(4096, kv_length=2047)
     check(2047, kv_length=4096)
-    check(4096, dim=128, kv_length=2048, window=(-1, 0))
+    check(4095, dim=128, kv_length=2048, window=(-1, 0))
+    check(4096, dim=128, kv_length=2048)
+    check(4096, dim=128, kv_length=2047, window=(-1, 0))
     check(1023, kv_length=2048, window=(8, 7))
     check(2048, kv_length=1024, window=(256, 256))
     monkeypatch.setenv(MODE, "1")

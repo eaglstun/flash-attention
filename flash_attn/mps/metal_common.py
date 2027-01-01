@@ -47,6 +47,18 @@ def padded_length(length, multiple=32):
     return (length + multiple - 1) // multiple * multiple
 
 
+def pack_tiles(x, rows):
+    """Pack BSHD into contiguous [batch, head, row tile, feature tile, 8, 8].
+
+    Each SIMD matrix load now touches 64 consecutive elements. The start
+    of a group of eight rows is still at row * head_dim within its head.
+    """
+    if rows != x.shape[1]:
+        x = torch.nn.functional.pad(x, (0, 0, 0, 0, 0, rows - x.shape[1]))
+    tiles = x.unflatten(1, (-1, 8)).unflatten(-1, (-1, 8))
+    return tiles.permute(0, 3, 1, 4, 2, 5).contiguous()
+
+
 def window_bounds(length, kv_length, causal, window_size):
     """Clamp radii around i + kv_length - length, using logical lengths."""
 

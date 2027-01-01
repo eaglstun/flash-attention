@@ -15,7 +15,7 @@ import os
 
 import torch
 
-from flash_attn.mps.metal_common import compile_kernel, padded_length, window_bounds
+from flash_attn.mps.metal_common import compile_kernel, pack_tiles, padded_length, window_bounds
 
 
 _SOURCE = r"""
@@ -43,6 +43,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     const ulong kv_row = KV ? head : ulong(group.y / heads_per_kv) * n;
     stats += q_row;
     // Each 8x8 fragment spans eight features of the same eight rows.
+    // Only the 128-wide inputs are tiled. All stores remain row-major.
+    constexpr uint stride = HEAD_DIM == 128 ? 8 : HEAD_DIM;
+    constexpr uint step = HEAD_DIM == 128 ? 64 : 8;
     constexpr uint tiles = HEAD_DIM / 8;
     constexpr uint blocks = BLOCK_ROWS / 8;
     Tile acc[tiles], aux[tiles];
@@ -83,14 +86,14 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
             #pragma unroll
             for (uint t = 0; t < tiles; ++t) {
                 InputTile x, y;
-                simdgroup_load(x, a + t * 8, D);
-                simdgroup_load(y, b + t * 8, D);
+                simdgroup_load(x, a + t * step, stride);
+                simdgroup_load(y, b + t * step, stride);
                 #pragma unroll
                 for (uint l = 0; l < blocks; ++l) {
                     InputTile kt, vt;
-                    const uint offset = (j + l * 8) * D + t * 8;
-                    simdgroup_load(kt, lhs + offset, D, ulong2(0), true);
-                    simdgroup_load(vt, rhs + offset, D, ulong2(0), true);
+                    const uint offset = (j + l * 8) * D + t * step;
+                    simdgroup_load(kt, lhs + offset, stride, ulong2(0), true);
+                    simdgroup_load(vt, rhs + offset, stride, ulong2(0), true);
                     simdgroup_multiply_accumulate(p[l], x, kt, p[l]);
                     simdgroup_multiply_accumulate(ds[l], y, vt, ds[l]);
                 }
@@ -152,9 +155,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                 #pragma unroll
                 for (uint l = 0; l < blocks; ++l) {
                     InputTile keys, values;
-                    uint offset = (j + l * 8) * D + t * 8;
-                    simdgroup_load(keys, lhs + offset, D);
-                    if (KV) simdgroup_load(values, rhs + offset, D);
+                    uint offset = (j + l * 8) * D + t * step;
+                    simdgroup_load(keys, lhs + offset, stride);
+                    if (KV) simdgroup_load(values, rhs + offset, stride);
                     simdgroup_multiply_accumulate(acc[t], ds[l], keys, acc[t]);
                     if (KV)
                         simdgroup_multiply_accumulate(aux[t], p[l], values, aux[t]);
@@ -216,19 +219,26 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
 """
 
 
+def _block_rows(dim):
+    # Keep the same streaming width on partial tiles as on aligned sequences.
+    return 64 if dim == 128 else 32
+
+
 def _kernel(dtype, dim, length, kv_length, windowed):
-    pq, pk = padded_length(length), padded_length(kv_length)
-    block_rows = 64 if dim == 128 and pq % 64 == 0 and pk % 64 == 0 else 32
+    block_rows = _block_rows(dim)
+    pq, pk = padded_length(length, block_rows), padded_length(kv_length, block_rows)
     return _compile_kernel(dtype, dim, block_rows, pq != length or pk != kv_length, windowed)
 
 
-@functools.lru_cache(maxsize=24)
+@functools.lru_cache(maxsize=16)
 def _compile_kernel(dtype, dim, block_rows, has_tail, windowed):
     return compile_kernel(_SOURCE, "dense_backward", dtype, dim, block_rows, has_tail, windowed)
 
 
 def _pack(t, padded):
-    """Give every 8x8 load a full tile in contiguous BHSD storage."""
+    """Give every SIMD load a full tile, including the final partial block."""
+    if t.shape[-1] == 128:
+        return pack_tiles(t, padded)
     x = t.transpose(1, 2)
     if padded != x.shape[2]:
         return torch.nn.functional.pad(x, (0, 0, 0, padded - x.shape[2])).contiguous()
@@ -241,7 +251,8 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, N
     """Return fp32 gradients in BSHD order, or None to use the torch path."""
     batch, length, heads, dim = q.shape
     kv_length, kv_heads = k.shape[1:3]
-    pq, pk = padded_length(length), padded_length(kv_length)
+    block_rows = _block_rows(dim)
+    pq, pk = padded_length(length, block_rows), padded_length(kv_length, block_rows)
     left, right, windowed = window_bounds(length, kv_length, causal, window_size)
     diagonal_causal = right == 0 and length == kv_length
     # Wide windows use the dense thresholds. Narrow windows skip enough
@@ -250,7 +261,10 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, N
     if windowed and left + right + 1 <= shorter // 2:
         use_by_default = shorter >= 1024
     elif length != kv_length:
-        use_by_default = dim == 64 and shorter >= 2048
+        # With a long causal prefix the 128-wide kernel can skip at least
+        # half of the query rows, even without a local window.
+        causal_prefix = right == 0 and length >= 2 * kv_length
+        use_by_default = shorter >= 2048 and (dim == 64 or causal_prefix)
     else:
         use_by_default = length >= 2048 if diagonal_causal else dim == 64 and length >= 4096
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
@@ -277,7 +291,10 @@ def dense_backward(dout, q, k, v, *, causal, softmax_scale, window_size=(None, N
     if kernel is None:
         return None
     inputs = [_pack(q, pq), _pack(k, pk), _pack(v, pk), _pack(dout, pq)]
-    outputs = [torch.empty_like(t, dtype=torch.float32) for t in inputs[:3]]
+    outputs = [
+        torch.empty((batch, h, rows, dim), dtype=torch.float32, device=q.device)
+        for h, rows in ((heads, pq), (kv_heads, pk), (kv_heads, pk))
+    ]
     stats = torch.empty((batch, heads, pq, 4), device=q.device, dtype=torch.float32)
     # Translate i + shift - left <= j <= i + shift + right into signed
     # offsets around i. Swapping the offsets gives the transposed mask.

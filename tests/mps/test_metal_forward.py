@@ -58,6 +58,9 @@ def _reference(q, k, v, causal, window, scale):
     [
         (64, 64, 64, 4),
         (96, 96, 128, 1),
+        # Masked prefix ends in the second query tile, with a partial final pair.
+        (93, 82, 128, 2),
+        (15, 127, 128, 1),
         (131, 33, 64, 2),
         (67, 129, 125, 2),
         (128, 64, 128, 4),
@@ -104,11 +107,12 @@ def test_output_and_lse(require_metal, dtype, nq, nk, dim, kv_heads, causal, win
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("packed", [True, False])
 @pytest.mark.parametrize("scale", [0.0, 0.21])
-def test_training(require_metal, monkeypatch, dtype, packed, scale):
+@pytest.mark.parametrize("dim", [64, 128])
+def test_training(require_metal, monkeypatch, dtype, packed, scale, dim):
     """Exercise autograd without LSE and check all gradients independently."""
     monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "1")
     torch.manual_seed(89)
-    qkv = torch.randn(2, 129, 3, 4, 64).to(dtype)
+    qkv = torch.randn(2, 129, 3, 4, dim).to(dtype)
     g = torch.randn_like(qkv[:, :, 0])
     window = (31, 5)
     x = qkv.to("mps").requires_grad_()
@@ -139,16 +143,17 @@ def test_training(require_metal, monkeypatch, dtype, packed, scale):
 
 
 @pytest.mark.parametrize("need_lse", [False, True])
-def test_preallocated_and_offset(require_metal, need_lse):
+@pytest.mark.parametrize("dim", [64, 128])
+def test_preallocated_and_offset(require_metal, need_lse, dim):
     torch.manual_seed(19)
-    src = torch.randn(4, 1, 64, 1, 64, dtype=torch.float16)
+    src = torch.randn(4, 1, 64, 1, dim, dtype=torch.float16)
     q, k, v = src.to("mps")[1:].unbind()
     target = torch.empty_like(q)
     out, lse, _, _ = fa2_backend.fwd(
         q, k, v, target, None, 0.0, None, True, -1, -1, 0.0, False, None, need_lse=need_lse
     )
     assert out is target
-    ref, normalizer = _reference(*src[1:].float().unbind(), True, (-1, -1), 0.125)
+    ref, normalizer = _reference(*src[1:].float().unbind(), True, (-1, -1), dim**-0.5)
     torch.testing.assert_close(out.cpu(), ref.half())
     if need_lse:
         torch.testing.assert_close(lse.cpu(), normalizer, atol=2e-5, rtol=2e-5)
@@ -197,6 +202,8 @@ def test_unavailable_compiler(monkeypatch):
     [
         (2048, 2048, 64, False, (-1, -1), True),
         (2049, 2049, 128, True, (-1, -1), True),
+        (2048, 2048, 128, False, (-1, -1), True),
+        (2048, 4096, 128, True, (-1, -1), True),
         (2049, 4097, 128, False, (256, 63), False),
         (4096, 2048, 64, True, (-1, -1), False),
         (4097, 2048, 128, True, (-1, -1), False),
@@ -243,7 +250,7 @@ def test_auto_keeps_sdpa(monkeypatch):
     for nq, nk, dim, causal, window, lse in [
         (2047, 2048, 64, True, (32, 0), True),
         (2048, 2048, 64, True, (-1, -1), False),
-        (4096, 4096, 128, False, (-1, -1), True),
+        (4096, 4096, 128, False, (-1, -1), False),
         (2048, 4096, 128, True, (-1, -1), False),
         (2048, 2048, 128, False, (256, 256), False),
     ]:
