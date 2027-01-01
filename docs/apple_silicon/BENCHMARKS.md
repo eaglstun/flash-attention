@@ -1,6 +1,8 @@
 # FlashAttention on Apple Silicon — Benchmarks
 
-See [Phase 3d](#phase-3d--fa2-training) for the December 2026 training results.
+See [head dimension 128 tuning](#tuning-head-dimension-128) for the latest
+Metal kernel comparison and [Phase 3d](#phase-3d--fa2-training) for earlier
+training results.
 
 > **Phase 3a (2026-07-12) — the two batching wins, landed.** Work items 1
 > and 2 of the Phase 3 list below are done; the section
@@ -876,6 +878,8 @@ done
 
 ### Cross-attention
 
+These results predate the [dimension 128 update](#tuning-head-dimension-128).
+
 On an M4 Max with PyTorch 2.16.0, we compared the public FA2 backward
 with and without Metal. Inputs were fp16 with batch size 1, eight query
 heads and two KV heads. Times are medians in milliseconds over seven
@@ -897,8 +901,9 @@ At dimension 64 with 4,096 queries, 2,048 keys and no mask, sampled
 extra backward memory fell from 581–583 MiB to 15 MiB. Sampling can miss
 short-lived allocations. Forward plus backward took 10.73–10.91 ms with
 Metal and 12.31–12.32 ms with PyTorch. For the same lengths at dimension
-128, dense Metal backward was slower. The [dispatch rules](MPS_STATUS.md#fused-metal-backward)
-keep that case opt-in. Narrow windows benefited at both dimensions.
+128, the original dense Metal backward was slower. The tuned kernel now
+runs automatically for this causal shape. See the
+[updated measurements](#tuning-head-dimension-128).
 
 ```sh
 for order in baseline-first metal-first; do
@@ -957,5 +962,72 @@ for dim in 64 128; do
     python benchmarks/mps/bench_forward.py --head-dim "$dim" --lengths 8192 --window-size 256 0 --causal
     python benchmarks/mps/bench_forward.py --head-dim "$dim" --lengths 4096 --causal --lse
     python benchmarks/mps/bench_forward.py --head-dim "$dim" --lengths 4096 --kv-length 2048 --causal
+done
+```
+
+
+### Tuning head dimension 128
+
+The forward kernel now reuses each KV fragment across sixteen queries.
+Both kernels pack the inputs they stream into contiguous 8 × 8 tiles.
+The timings include packing, padding and the public FA2 interface.
+
+We compared the merged kernels at `4f89119`, the tuned kernels and the
+PyTorch fallback in the same process on an M4 Max with PyTorch 2.16.0.
+Inputs were fp16, batch size 1, eight query heads and two KV heads. Q and
+KV are token counts. Each range gives the medians in milliseconds from
+two runs in opposite orders, each with three warmups and five synchronized
+iterations. We forced each path to isolate the change. Automatic dispatch
+selects forward and backward independently.
+
+| Workload | Q | KV | Previous Metal | Tuned Metal | PyTorch |
+|---|---:|---:|---:|---:|---:|
+| Full forward | 4096 | 4096 | 22.08–24.72 | 9.51–10.97 | 5.76–6.50 |
+| Full forward with LSE | 4096 | 4096 | 21.97–26.01 | 10.32–10.53 | 14.45–14.59 |
+| Full backward | 4096 | 4096 | 81.59–83.62 | 49.47–52.04 | 29.90–30.74 |
+| Causal backward | 4096 | 4096 | 39.60–40.21 | 24.62–25.92 | 30.08–30.92 |
+| Causal cross-attention forward | 4096 | 2048 | 2.36–2.38 | 1.70–1.72 | 3.41–3.56 |
+| Causal cross-attention backward | 4096 | 2048 | 9.02–10.01 | 6.53–6.56 | 7.67–7.85 |
+| Causal cross-attention forward + backward | 4096 | 2048 | 11.05–11.26 | 7.97–8.08 | 11.00–11.83 |
+| Window (256, 63) forward + backward | 4096 | 4096 | 9.20–9.94 | 5.89–6.31 | 16.17–17.10 |
+
+PyTorch still wins full attention without LSE. Requesting LSE changes
+the comparison because Metal computes it during the forward pass.
+At 8,192 tokens, a separate full forward comparison with LSE took
+46.22–46.33 ms on Metal and 52.97–56.10 ms on PyTorch. For causal
+cross-attention, a long prefix of fully masked queries lets the Metal
+kernels skip work in both directions. See the
+[dispatch rules](MPS_STATUS.md#fused-metal-forward).
+
+With both switches set to `auto`, a separate forward-plus-backward
+comparison used seven iterations per run, again in opposite orders.
+These figures include the normal choice of kernel for each pass.
+
+| Mask | Q | KV | Previous default (ms) | Tuned default (ms) |
+|---|---:|---:|---:|---:|
+| Causal | 4096 | 4096 | 43.82–44.18 | 28.67–28.78 |
+| Causal | 4096 | 2048 | 9.91–9.93 | 7.85–7.87 |
+| Window (256, 63) | 4096 | 4096 | 9.07–10.07 | 5.77–5.87 |
+| None | 4096 | 4096 | 35.98–36.05 | 34.13–36.17 |
+
+To compare revisions, run the commands below from each checkout. Add
+`--metal-first` to the forward commands and use `--compare-metal metal-first`
+for backward to reverse the order. The backward benchmark toggles only
+backward, so compare the baseline row with forward disabled to the Metal
+row with forward enabled for the full training comparison.
+
+```sh
+export PYTHONPATH=.
+python benchmarks/mps/bench_forward.py --head-dim 128 --lengths 4096 --iters 5
+python benchmarks/mps/bench_forward.py --head-dim 128 --lengths 4096 8192 --lse --iters 5
+python benchmarks/mps/bench_forward.py --head-dim 128 --lengths 4096 --kv-length 2048 --causal --iters 5
+bench_hd128_backward() {
+    python benchmarks/mps/bench_backward.py --head-dim 128 --kv-heads 2 \
+        --lengths 4096 --iters 5 --compare-metal baseline-first "$@"
+}
+for mode in 0 1; do
+    FLASH_ATTENTION_MPS_METAL_FORWARD="$mode" bench_hd128_backward
+    FLASH_ATTENTION_MPS_METAL_FORWARD="$mode" bench_hd128_backward --kv-length 2048
+    FLASH_ATTENTION_MPS_METAL_FORWARD="$mode" bench_hd128_backward --window-size 256 63
 done
 ```

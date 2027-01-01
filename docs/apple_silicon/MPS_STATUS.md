@@ -105,8 +105,12 @@ GQA and MQA, including packed tensors, unequal Q and KV lengths, causal masks
 and sliding windows. ALiBi, softcap, varlen, KV cache and FA4 keep their
 existing paths.
 
-Each SIMD group processes eight queries. It visits only KV tiles intersecting
-their visible range, using the same bottom-right alignment as the backward.
+At head dimension 64 each SIMD group processes eight queries. At dimension
+128 it processes sixteen, sharing each loaded key and value across two
+eight-row query tiles. K and V are packed into contiguous 8 × 8 tiles
+internally. Callers keep the same tensor layout. Each group visits only KV
+tiles intersecting its visible range, using the same bottom-right alignment
+as the backward.
 The kernel accumulates the running maximum, softmax denominator and weighted
 values in fp32. It writes the output in the input dtype and can emit fp32
 log-sum-exp (LSE) in the same pass. A fully masked row has zero output and
@@ -119,13 +123,13 @@ of the following conditions must hold.
   the aligned key.
 - The right radius is zero and Q is at least twice as long as KV. This
   lets the kernel skip a fully masked prefix.
-- The caller requests LSE at head dimension 64, or requests LSE at head
-  dimension 128 with a zero right radius and at least as many queries as keys.
+- The caller requests LSE at either supported head dimension.
 
 Causal attention sets the right radius to zero. For the public FA2 functions,
 `return_attn_probs=True` requests LSE. This can change the selected kernel
 and introduce small rounding differences. Ordinary full attention without LSE
-continues to use PyTorch SDPA. See the [M4 Max measurements](BENCHMARKS.md#fused-metal-forward).
+continues to use PyTorch SDPA. See the [initial forward measurements](BENCHMARKS.md#fused-metal-forward)
+and the [head dimension 128 update](BENCHMARKS.md#tuning-head-dimension-128).
 
 Set `FLASH_ATTENTION_MPS_METAL_FORWARD=0` to disable the kernel or `=1`
 to try it on any supported shape. If shader compilation or the SIMD layout
@@ -170,8 +174,11 @@ out-of-window positions within the boundary blocks. See the
 For wider windows and unrestricted attention, the defaults depend on
 the original lengths. With **unequal lengths**, Metal runs by default at
 padded head dimension 64 when both sequences have at least 2,048 tokens,
-with or without a causal mask. Dimension 128 stays opt-in based on the
-[cross-attention measurements](BENCHMARKS.md#cross-attention).
+with or without a causal mask. At dimension 128, both sequences must
+also have at least 2,048 tokens, the right radius must be zero and Q must
+be at least twice as long as KV. These defaults reflect the
+[cross-attention measurements](BENCHMARKS.md#cross-attention) and
+[updated dimension 128 timings](BENCHMARKS.md#tuning-head-dimension-128).
 
 With **equal lengths**, the table below applies. A zero right radius
 uses the causal column.
@@ -198,12 +205,13 @@ The first dispatch computes dQ and three fp32 statistics per query. The
 second computes dK and dV. Each gradient element has one writer. Temporary
 storage grows linearly with sequence length.
 
-For partial tiles, the backend rounds the Q and KV row counts up to
-multiples of 32 independently. Both passes mask the extra positions before exponentiation and return
-gradients only for the original rows. Aligned sequences skip padding and the
-compiler removes the extra mask. With head dimension 128 and both internal
-row counts divisible by 64, the kernel uses 8 × 64 tiles. Other shapes use
-8 × 32 tiles. See [partial-tile benchmarks](BENCHMARKS.md#partial-tiles).
+The backward rounds Q and KV lengths up independently to match its
+streaming block size. Dimension 64 uses 8 × 32 tiles. Dimension 128 packs
+its four inputs into contiguous 8 × 8 tiles and streams 64 rows at a time,
+including the final partial block. Each pass masks padding before
+exponentiation and returns gradients only for the original rows. Aligned
+sequences skip padding. Changing the block size can introduce small fp32
+rounding differences on partial tiles.
 
 ## Performance caveats, stated plainly
 
