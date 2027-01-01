@@ -1,8 +1,8 @@
 # FlashAttention on Apple Silicon — Benchmarks
 
-See [head dimension 128 tuning](#tuning-head-dimension-128) for the latest
-Metal kernel comparison and [Phase 3d](#phase-3d--fa2-training) for earlier
-training results.
+See [uniform packed batches](#uniform-packed-batches) for FA2 varlen timings,
+[head dimension 128 tuning](#tuning-head-dimension-128) for dense Metal
+comparisons and [Phase 3d](#phase-3d--fa2-training) for earlier training results.
 
 > **Phase 3a (2026-07-12) — the two batching wins, landed.** Work items 1
 > and 2 of the Phase 3 list below are done; the section
@@ -1030,4 +1030,38 @@ for mode in 0 1; do
     FLASH_ATTENTION_MPS_METAL_FORWARD="$mode" bench_hd128_backward --kv-length 2048
     FLASH_ATTENTION_MPS_METAL_FORWARD="$mode" bench_hd128_backward --window-size 256 63
 done
+```
+
+### Uniform packed batches
+
+On an M4 Max with PyTorch 2.16.0, two 2,048-token sequences with a
+`(256, 63)` window and head dimension 64 took about **3.1 ms** for forward
+and backward with automatic dispatch, down from **16.3 ms** with both
+Metal kernels disabled.
+
+These timings cover the public `flash_attn_varlen_func` call, including
+reading sequence offsets. Inputs were FP16 with two sequences, eight query
+heads and two KV heads. Q and KV lengths are per sequence. Forward requests
+log-sum-exp (LSE) with `return_attn_probs=True`. Training runs forward and
+`torch.autograd.grad` without requesting LSE. Each cell shows the median
+time in milliseconds over seven iterations after three warmups, with the
+range spanning two runs in opposite order.
+
+| Head dim | Q | KV | Mask | PyTorch fwd + LSE | Auto fwd + LSE | PyTorch train | Auto train |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 64 | 2048 | 2048 | causal | 5.56–5.69 | 1.67–2.32 | 13.65–13.73 | 8.00–8.05 |
+| 64 | 2048 | 2048 | (256, 63) | 5.73–5.85 | 0.91–0.96 | 16.20–16.36 | 3.03–3.30 |
+| 64 | 4096 | 2048 | causal | 10.27–10.33 | 1.76–2.01 | 30.86–30.97 | 8.72–9.04 |
+| 128 | 2048 | 2048 | causal | 6.76–6.99 | 3.30–3.36 | 19.05–19.09 | 16.38–16.89 |
+| 128 | 2048 | 2048 | (256, 63) | 8.04–8.69 | 1.61–1.65 | 23.64–24.07 | 6.49–7.56 |
+| 128 | 4096 | 2048 | causal | 14.96 | 3.69–4.63 | 45.70–48.11 | 19.00–19.87 |
+
+Automatic [dispatch](MPS_STATUS.md#uniform-packed-batches) selected SDPA
+forward and Metal backward for square causal training. The windowed and
+cross-attention training cases used Metal for both passes. The older
+`--skew` sweep measures the PyTorch driver's batching heuristic.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform --auto-first
 ```

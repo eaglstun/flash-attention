@@ -3,8 +3,8 @@
 ``flash_attn/flash_attn_interface.py`` binds its entire compute backend to a single
 module named ``flash_attn_gpu`` and calls exactly five functions on it, all
 positionally: ``fwd``, ``varlen_fwd``, ``bwd``, ``varlen_bwd``, ``fwd_kvcache``.
-This module mirrors that ABI for Apple Silicon. Dense attention can use
-fused Metal forward and backward kernels. Other calls use the shared
+This module mirrors that ABI for Apple Silicon. Dense and uniform packed
+attention can use fused Metal kernels. Other calls use the shared
 MPS core (``flash_attn/mps/core.py``) and the varlen driver
 (``flash_attn/mps/varlen.py``). See docs/apple_silicon/MPS_STATUS.md for the
 feature matrix and performance caveats.
@@ -47,7 +47,7 @@ import torch
 
 from flash_attn.mps import core, metal_backward, metal_forward
 from flash_attn.mps.core import mps_flash_attn_func
-from flash_attn.mps.varlen import mps_flash_attn_varlen
+from flash_attn.mps.varlen import mps_flash_attn_varlen, varlen_layout
 
 _INF = float("inf")
 _NEG_INF = float("-inf")
@@ -257,22 +257,43 @@ def varlen_fwd(
         _unsupported("paged KV cache (block_table)")
     if leftpad_k is not None:
         _unsupported("leftpad_k in varlen_fwd")
+    layout = varlen_layout(q, k, cu_seqlens_q, cu_seqlens_k, seqused_k=seqused_k)
+    window = _window(window_size_left, window_size_right)
     with torch.no_grad():
-        out_c, lse = mps_flash_attn_varlen(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            seqused_k=seqused_k,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            window_size=_window(window_size_left, window_size_right),
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_lse=need_lse,
-        )
-        lse = _flip_lse_inf(lse) if need_lse else _skipped_lse(q)
+        views = layout.uniform_views(q, k, v) if softcap == 0.0 and alibi_slopes is None else None
+        result = None
+        if views is not None:
+            result = metal_forward.dense_forward(
+                *views,
+                causal=causal,
+                softmax_scale=softmax_scale,
+                window_size=window,
+                need_lse=need_lse,
+            )
+        if result is not None:
+            dense_out, lse = result
+            out_c = dense_out.flatten(0, 1)
+            if need_lse:
+                # Metal already emits FA2's +inf for fully masked queries.
+                lse = lse.transpose(0, 1).flatten(1)
+        else:
+            out_c, lse = mps_flash_attn_varlen(
+                q,
+                k,
+                v,
+                _layout=layout,
+                seqused_k=seqused_k,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+                return_lse=need_lse,
+            )
+            if need_lse:
+                lse = _flip_lse_inf(lse)
+        if not need_lse:
+            lse = _skipped_lse(q)
     S_dmask, rng_state = _empty_aux(q)
     return _fill_out(out, out_c), lse, S_dmask, rng_state
 
@@ -427,7 +448,26 @@ def varlen_bwd(
         dk = torch.empty_like(k)
     if dv is None:
         dv = torch.empty_like(v)
-    batch = cu_seqlens_q.numel() - 1
+    layout = varlen_layout(q, k, cu_seqlens_q, cu_seqlens_k)
+    batch = layout.batch
+    window = _window(window_size_left, window_size_right)
+    if softcap == 0.0 and alibi_slopes is None:
+        views = layout.uniform_views(q, k, v)
+        if views is not None:
+            grads = metal_backward.dense_backward(
+                dout.unflatten(0, (batch, -1)),
+                *views,
+                causal=causal,
+                softmax_scale=softmax_scale,
+                window_size=window,
+            )
+            if grads is not None:
+                # Split the destination token axis, including strided packed
+                # gradient buffers. Flattening the Metal results could copy.
+                for dst, grad in zip((dq, dk, dv), grads):
+                    dst.unflatten(0, (batch, -1)).copy_(grad)
+                return dq, dk, dv, _softmax_d_varlen(dout, out, batch)
+
     q_l = q.detach().requires_grad_()
     k_l = k.detach().requires_grad_()
     v_l = v.detach().requires_grad_()
@@ -436,11 +476,10 @@ def varlen_bwd(
             q_l,
             k_l,
             v_l,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
+            _layout=layout,
             softmax_scale=softmax_scale,
             causal=causal,
-            window_size=_window(window_size_left, window_size_right),
+            window_size=window,
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_lse=False,

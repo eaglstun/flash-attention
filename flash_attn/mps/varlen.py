@@ -3,9 +3,8 @@
 One differentiable driver around the dense core
 (:func:`flash_attn.mps.core.mps_flash_attn_func`), shared by both seams:
 
-- the FA2 ``flash_attn_gpu`` ABI adapter (``fa2_backend.py``) wraps it in
-  ``no_grad`` for ``varlen_fwd`` and in ``enable_grad`` + ``autograd.grad``
-  for ``varlen_bwd``;
+- FA2 first tries dense Metal on fully used uniform packed batches. It
+  reuses the parsed layout here for the PyTorch fallback in either pass.
 - the FA4 ``flash_attn.cute.interface`` seam (``fa4_backend.py``) calls it
   directly — every op here (index gather/scatter, ``F.pad``) is
   differentiable, so autograd provides the backward.
@@ -44,7 +43,7 @@ Layout conventions (matching the CUDA extensions):
   native convention; the FA2 adapter flips the sign — see fa2_backend.py).
 """
 
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -120,11 +119,13 @@ def _seq_lengths(x, cu_seqlens, seqused, batch, name):
         fulls = [x.shape[1]] * batch
     else:
         raise ValueError(f"{name} must be 3D (packed) or 4D (batched), got {x.dim()}D")
-    if seqused is not None:
-        used = [min(int(u), f) for u, f in zip(seqused.tolist(), fulls)]
-    else:
-        used = fulls
-    return starts, used, fulls
+    return starts, _used_lengths(fulls, seqused), fulls
+
+
+def _used_lengths(fulls, seqused):
+    if seqused is None:
+        return fulls
+    return [min(int(u), f) for u, f in zip(seqused.tolist(), fulls)]
 
 
 def _slice_seq(x, i, start, n):
@@ -209,6 +210,60 @@ def _prefer_batched(batch, q_used, k_used, loop_hits_sdpa, grad_mode):
     return batched_est < loop_est
 
 
+class VarlenLayout(NamedTuple):
+    """Host-side offsets and lengths shared by Metal selection and the PyTorch driver."""
+
+    batch: int
+    q_starts: list
+    q_used: list
+    q_fulls: list
+    k_starts: list
+    k_used: list
+    k_fulls: list
+
+    def uniform_views(self, q, k, v):
+        """Return zero-copy BSHD views only for full, rectangular packed inputs."""
+        if self.batch <= 0 or q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:
+            return None
+        for x, starts, used, fulls in (
+            (q, self.q_starts, self.q_used, self.q_fulls),
+            (k, self.k_starts, self.k_used, self.k_fulls),
+        ):
+            n = fulls[0]
+            if (
+                starts[0] != 0
+                or n <= 0
+                or self.batch * n != x.shape[0]
+                or fulls.count(n) != self.batch
+                or used != fulls
+            ):
+                return None
+        return tuple(x.unflatten(0, (self.batch, -1)) for x in (q, k, v))
+
+
+def varlen_layout(q, k, cu_seqlens_q, cu_seqlens_k, seqused_q=None, seqused_k=None):
+    """Read each boundary vector once, including when both Q and KV share it."""
+    if q.dim() == 3 and cu_seqlens_q is not None:
+        batch = cu_seqlens_q.numel() - 1
+    elif q.dim() == 4:
+        batch = q.shape[0]
+    else:
+        raise ValueError("q must be 4D (batched) or 3D packed with cu_seqlens_q")
+
+    q_starts, q_used, q_fulls = _seq_lengths(q, cu_seqlens_q, seqused_q, batch, "query")
+    if q.dim() == k.dim() == 3 and cu_seqlens_q is cu_seqlens_k:
+        k_starts, k_fulls = q_starts, q_fulls
+        k_used = q_used if seqused_k is seqused_q else _used_lengths(k_fulls, seqused_k)
+    else:
+        k_starts, k_used, k_fulls = _seq_lengths(k, cu_seqlens_k, seqused_k, batch, "key")
+    if q.dim() == 3 and batch > 0 and q_starts[-1] + q_fulls[-1] != q.shape[0]:
+        raise ValueError(
+            f"cu_seqlens_q covers {q_starts[-1] + q_fulls[-1]} tokens but q has {q.shape[0]}"
+        )
+
+    return VarlenLayout(batch, q_starts, q_used, q_fulls, k_starts, k_used, k_fulls)
+
+
 def mps_flash_attn_varlen(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -226,6 +281,7 @@ def mps_flash_attn_varlen(
     learnable_sink: Optional[torch.Tensor] = None,
     return_lse: bool = True,
     _force_batched: Optional[bool] = None,
+    _layout: Optional[VarlenLayout] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Varlen attention: one padded batched core call, or a per-sequence loop
     for pathologically skewed lengths (module docstring has the strategy).
@@ -236,20 +292,11 @@ def mps_flash_attn_varlen(
     (batched q), with ``-inf`` on fully-masked / unused rows.
 
     ``_force_batched`` pins the strategy (tests and benchmarks only).
+    ``_layout`` lets FA2 reuse the boundary readback after a Metal fallback.
     """
-    if q.dim() == 3 and cu_seqlens_q is not None:
-        batch = cu_seqlens_q.numel() - 1
-    elif q.dim() == 4:
-        batch = q.shape[0]
-    else:
-        raise ValueError("q must be 4D (batched) or 3D packed with cu_seqlens_q")
-
-    q_starts, q_used, q_fulls = _seq_lengths(q, cu_seqlens_q, seqused_q, batch, "query")
-    k_starts, k_used, k_fulls = _seq_lengths(k, cu_seqlens_k, seqused_k, batch, "key")
-    if q.dim() == 3 and batch > 0 and q_starts[-1] + q_fulls[-1] != q.shape[0]:
-        raise ValueError(
-            f"cu_seqlens_q covers {q_starts[-1] + q_fulls[-1]} tokens but q has {q.shape[0]}"
-        )
+    if _layout is None:
+        _layout = varlen_layout(q, k, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
+    batch, q_starts, q_used, q_fulls, k_starts, k_used, k_fulls = _layout
 
     plain_flags = (
         softcap == 0.0
