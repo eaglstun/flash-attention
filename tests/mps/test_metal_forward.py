@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from checks import check_tensor_budget
+from checks import check_tensor_budget, fa2_reference
 
 from flash_attn import flash_attn_func, flash_attn_kvpacked_func, flash_attn_qkvpacked_func
 from flash_attn.mps import fa2_backend, metal_forward
@@ -32,24 +32,6 @@ def require_metal(monkeypatch):
     monkeypatch.setattr(metal_forward, "dense_forward", record)
     yield calls
     assert calls
-
-
-def _reference(q, k, v, causal, window, scale):
-    """Explicit CPU attention, including bottom-right alignment and empty rows."""
-    nq, nk = q.shape[1], k.shape[1]
-    group = q.shape[2] // k.shape[2]
-    offset = torch.arange(nk)[None, :] - (torch.arange(nq)[:, None] + nk - nq)
-    left, right = window
-    if causal:
-        right = 0
-    keep = (offset >= -(nk if left < 0 else left)) & (offset <= (nq if right < 0 else right))
-    empty = ~keep.any(dim=-1)
-    keys, values = (x.transpose(1, 2).repeat_interleave(group, dim=1) for x in (k, v))
-    scores = (q.transpose(1, 2) @ keys.transpose(-1, -2)) * scale
-    scores = scores.masked_fill(~keep, -torch.inf)
-    lse = scores.logsumexp(dim=-1).masked_fill(empty, torch.inf)
-    probs = scores.masked_fill(empty[:, None], 0).softmax(dim=-1).masked_fill(empty[:, None], 0)
-    return (probs @ values).transpose(1, 2), lse
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -87,8 +69,8 @@ def test_output_and_lse(require_metal, dtype, nq, nk, dim, kv_heads, causal, win
     kv = torch.randn(2, nk, 2, kv_heads, dim).to(dtype)
     args = (q, *kv.unbind(2))
     scale = 0.17
-    ref, expected_lse = _reference(*(x.float() for x in args), causal, window, scale)
-    pt, _ = _reference(*args, causal, window, scale)
+    ref, expected_lse = fa2_reference(*(x.float() for x in args), causal, window, scale)
+    pt, _ = fa2_reference(*args, causal, window, scale)
     out, lse, mask = flash_attn_kvpacked_func(
         q.to("mps"),
         kv.to("mps"),
@@ -130,7 +112,7 @@ def test_training(require_metal, monkeypatch, dtype, packed, scale, dim):
         q, k, v = src.unbind(2)
         if not packed:
             k, v = k[:, :71], v[:, :71]
-        y, _ = _reference(q, k, v, False, window, scale)
+        y, _ = fa2_reference(q, k, v, False, window, scale)
         return y, torch.autograd.grad(y, src, g.to(src.dtype))[0]
 
     ref, dref = oracle(qkv.float())
@@ -153,7 +135,7 @@ def test_preallocated_and_offset(require_metal, need_lse, dim):
         q, k, v, target, None, 0.0, None, True, -1, -1, 0.0, False, None, need_lse=need_lse
     )
     assert out is target
-    ref, normalizer = _reference(*src[1:].float().unbind(), True, (-1, -1), dim**-0.5)
+    ref, normalizer = fa2_reference(*src[1:].float().unbind(), True, (-1, -1), dim**-0.5)
     torch.testing.assert_close(out.cpu(), ref.half())
     if need_lse:
         torch.testing.assert_close(lse.cpu(), normalizer, atol=2e-5, rtol=2e-5)

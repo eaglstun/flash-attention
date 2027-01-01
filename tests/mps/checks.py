@@ -77,3 +77,21 @@ def check_tensor_budget(
         f"{name}: max diff {diff_max:.3e} exceeds budget {budget:.3e} "
         f"(rtol={rtol} * pt_diff={diff_pt_max:.3e} + atol={atol:.3e}) [{detail}]"
     )
+
+
+def fa2_reference(q, k, v, causal, window, scale):
+    """Explicit CPU attention, including bottom-right alignment and empty rows."""
+    nq, nk = q.shape[1], k.shape[1]
+    group = q.shape[2] // k.shape[2]
+    offset = torch.arange(nk)[None, :] - (torch.arange(nq)[:, None] + nk - nq)
+    left, right = window
+    if causal:
+        right = 0
+    keep = (offset >= -(nk if left < 0 else left)) & (offset <= (nq if right < 0 else right))
+    empty = ~keep.any(dim=-1)
+    keys, values = (x.transpose(1, 2).repeat_interleave(group, dim=1) for x in (k, v))
+    scores = (q.transpose(1, 2) @ keys.transpose(-1, -2)) * scale
+    scores = scores.masked_fill(~keep, -torch.inf)
+    lse = scores.logsumexp(dim=-1).masked_fill(empty, torch.inf)
+    probs = scores.masked_fill(empty[:, None], 0).softmax(dim=-1).masked_fill(empty[:, None], 0)
+    return (probs @ values).transpose(1, 2), lse

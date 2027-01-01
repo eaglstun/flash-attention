@@ -9,9 +9,13 @@ alternatives as the Phase 2 survey, so before/after is apples-to-apples.
 Usage:
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py           # main table
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --skew    # heuristic sweep
+    PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform # packed FA2 training
+    PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform --auto-first
 """
 
+import os
 import sys
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -224,9 +228,56 @@ def skew_bench():
                 bench(f"{'lse  ' if lse else 'nolse'} {name}", run, budget_s=25)
 
 
+def uniform_bench(auto_first=False):
+    """Time the packed API, including offset readback, with dense Metal disabled and automatic."""
+    print(f"PyTorch {torch.__version__}, fp16, batch 2, 8 query heads, 2 KV heads")
+    modes = ("auto", "0") if auto_first else ("0", "auto")
+    for dim in (64, 128):
+        for nq, nk, causal, window in (
+            (2048, 2048, True, (-1, -1)),
+            (2048, 2048, False, (256, 63)),
+            (4096, 2048, True, (-1, -1)),
+        ):
+            torch.manual_seed(15)
+            inputs = [
+                torch.randn(2 * n, h, dim, dtype=torch.float16, device="mps", requires_grad=True)
+                for n, h in ((nq, 8), (nk, 2), (nk, 2))
+            ]
+            cu_q, cu_k = [torch.arange(3, device="mps", dtype=torch.int32) * n for n in (nq, nk)]
+            grad = torch.randn_like(inputs[0])
+
+            def forward(lse=False):
+                return flash_attn_varlen_func(
+                    *inputs,
+                    cu_q,
+                    cu_k,
+                    nq,
+                    nk,
+                    causal=causal,
+                    window_size=window,
+                    return_attn_probs=lse,
+                )
+
+            def train():
+                return torch.autograd.grad(forward(), inputs, grad)
+
+            print(f"Q={nq} KV={nk} dim={dim} causal={causal} window={window}")
+            for mode in modes:
+                with patch.dict(
+                    os.environ,
+                    FLASH_ATTENTION_MPS_METAL_FORWARD=mode,
+                    FLASH_ATTENTION_MPS_METAL_BACKWARD=mode,
+                ):
+                    label = "automatic" if mode == "auto" else "PyTorch"
+                    bench(f"{label} forward with LSE", lambda: forward(True), iters=7)
+                    bench(f"{label} forward + backward", train, iters=7)
+
+
 if __name__ == "__main__":
     sync()
-    if "--skew" in sys.argv:
+    if "--uniform" in sys.argv:
+        uniform_bench(auto_first="--auto-first" in sys.argv)
+    elif "--skew" in sys.argv:
         skew_bench()
     else:
         varlen_bench()
