@@ -17,6 +17,7 @@ if not torch.backends.mps.is_available():
 FORWARD = "FLASH_ATTENTION_MPS_METAL_FORWARD"
 NATIVE = "FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD"
 BACKWARD = "FLASH_ATTENTION_MPS_METAL_BACKWARD"
+NATIVE_BACKWARD = "FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD"
 
 
 def _offsets(lengths):
@@ -35,8 +36,9 @@ def calls(monkeypatch):
         def record(*args, **kwargs):
             result = original(*args, **kwargs)
             if result is not None:
-                if name == "varlen_forward":
-                    log.append((name, args[3].numel() - 1, args[0].size(0), args[1].size(0)))
+                if name.startswith("varlen_"):
+                    q, k, _, cu = args[:4] if name == "varlen_forward" else args[1:5]
+                    log.append((name, cu.numel() - 1, q.size(0), k.size(0)))
                 else:
                     q, k, v = args[-3:]
                     log.append((name, q.size(0), q.size(1), k.size(1)))
@@ -47,6 +49,7 @@ def calls(monkeypatch):
     track(metal_forward, "dense_forward")
     track(metal_forward, "varlen_forward")
     track(metal_backward, "dense_backward")
+    track(metal_backward, "varlen_backward")
     return log
 
 
@@ -63,6 +66,7 @@ def _reference(inputs, grad, qlens, klens, causal, window):
     return (out, *grads), lse
 
 
+@pytest.mark.parametrize("native_backward", [False, True])
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("causal,window", [(True, (-1, -1)), (False, (15, 4)), (False, (-1, -1))])
@@ -77,11 +81,24 @@ def _reference(inputs, grad, qlens, klens, causal, window):
     ],
 )
 def test_grouped_public(
-    monkeypatch, calls, native, packing, qlens, klens, hk, dim, dtype, causal, window, need_lse
+    monkeypatch,
+    calls,
+    native,
+    native_backward,
+    packing,
+    qlens,
+    klens,
+    hk,
+    dim,
+    dtype,
+    causal,
+    window,
+    need_lse,
 ):
     monkeypatch.setenv(FORWARD, "1")
     monkeypatch.setenv(BACKWARD, "1")
     monkeypatch.setenv(NATIVE, "1" if native else "0")
+    monkeypatch.setenv(NATIVE_BACKWARD, "1" if native_backward else "0")
     torch.manual_seed(143)
     inputs = [
         torch.randn(sum(lengths), h, dim).to(dtype)
@@ -111,12 +128,15 @@ def test_grouped_public(
         grads = (grads[0], *grads[1].unbind(1))
 
     pairs = list(zip(qlens, klens))
-    forward = [("varlen_forward", len(qlens), sum(qlens), sum(klens))] if native else []
-    assert calls == forward + [
-        (name, pairs.count(pair), *pair)
-        for name in (("dense_backward",) if native else ("dense_forward", "dense_backward"))
-        for pair in dict.fromkeys(pairs)
-    ]
+    expected_calls = []
+    for name, packed in (("forward", native), ("backward", native_backward)):
+        if packed:
+            expected_calls.append((f"varlen_{name}", len(qlens), sum(qlens), sum(klens)))
+        else:
+            expected_calls.extend(
+                (f"dense_{name}", pairs.count(pair), *pair) for pair in dict.fromkeys(pairs)
+            )
+    assert calls == expected_calls
     ref, lse = _reference([x.float() for x in inputs], grad, qlens, klens, causal, window)
     pt, _ = _reference(inputs, grad, qlens, klens, causal, window)
     for name, actual, expected, baseline in zip(("out", "dq", "dk", "dv"), (out, *grads), ref, pt):
@@ -141,6 +161,7 @@ def test_grouped_public(
 def test_auto(monkeypatch, calls, lengths, dim, causal, window, lse, expected):
     monkeypatch.delenv(FORWARD, raising=False)
     monkeypatch.delenv(BACKWARD, raising=False)
+    monkeypatch.setenv(NATIVE_BACKWARD, "0")
     monkeypatch.setenv(NATIVE, "0")  # Exercise grouped dispatch and its 32-pair cap.
     torch.manual_seed(14)
     x = torch.randn(sum(lengths), 3, 1, dim, device="mps", dtype=torch.bfloat16, requires_grad=True)
@@ -160,6 +181,7 @@ def test_auto(monkeypatch, calls, lengths, dim, causal, window, lse, expected):
 def test_partial_dispatch_falls_back(monkeypatch, failure):
     """A missing tail specialization must fall back for the whole pass."""
     monkeypatch.setenv(NATIVE, "0")
+    monkeypatch.setenv(NATIVE_BACKWARD, "0")
     lengths = [64, 33, 64]
     torch.manual_seed(474)
     x = torch.randn(sum(lengths), 3, 2, 64, device="mps", dtype=torch.float16, requires_grad=True)
@@ -201,8 +223,8 @@ def test_partial_dispatch_falls_back(monkeypatch, failure):
 @pytest.mark.parametrize("dtype,dim", [(torch.float16, 64), (torch.bfloat16, 128)])
 @pytest.mark.parametrize("causal,window", [(True, (-1, -1)), (False, (3, 1))])
 def test_native_irregular(monkeypatch, calls, dtype, dim, causal, window):
-    """One dispatch above the group cap, including very short final fragments."""
-    for flag in (FORWARD, BACKWARD, NATIVE):
+    """Count both passes above the group cap, including short final fragments."""
+    for flag in (FORWARD, BACKWARD, NATIVE, NATIVE_BACKWARD):
         monkeypatch.delenv(flag, raising=False)
     torch.manual_seed(482)
     qlens = list(range(1, 41))
@@ -215,6 +237,13 @@ def test_native_irregular(monkeypatch, calls, dtype, dim, causal, window):
     cuk = torch.cat([cuq[:1], _offsets(klens)])[1:]
     launches = []
     kernel = metal_forward._varlen_kernel(dtype, dim)
+    backward_kernel = metal_backward._varlen_kernel(dtype, dim)
+
+    def record_backward(*args, **kwargs):
+        launches.append(kwargs["threads"])
+        return backward_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(metal_backward, "_varlen_kernel", lambda *args: record_backward)
 
     def record(*args, **kwargs):
         launches.append(kwargs["threads"])
@@ -233,8 +262,14 @@ def test_native_irregular(monkeypatch, calls, dtype, dim, causal, window):
         return_attn_probs=True,
     )
     grads = torch.autograd.grad(out, leaves, grad.to("mps"))
-    assert calls == [("varlen_forward", len(qlens), sum(qlens), sum(klens))]
-    assert launches == [(256 if dim == 64 else 128, 2 * len(qlens))]
+    assert calls == [
+        (name, len(qlens), sum(qlens), sum(klens)) for name in ("varlen_forward", "varlen_backward")
+    ]
+    assert launches == [
+        (256 if dim == 64 else 128, 2 * len(qlens)),
+        (256, 2 * len(qlens)),
+        (256, len(qlens)),
+    ]
     ref, lse = _reference([x.float() for x in inputs], grad, qlens, klens, causal, window)
     pt, _ = _reference(inputs, grad, qlens, klens, causal, window)
     for name, actual, expected, baseline in zip(("out", "dq", "dk", "dv"), (out, *grads), ref, pt):
@@ -254,9 +289,17 @@ def test_native_tail_isolation(monkeypatch, calls, dim):
     x = torch.zeros(17, 3, 1, dim, dtype=torch.float16, device="mps")
     x[:, 2] = 1
     x[9, 2] = float("nan")
-    out = flash_attn_varlen_qkvpacked_func(x, cu, 9)
-    assert calls == [("varlen_forward", 3, 17, 17)]
+    monkeypatch.setenv(BACKWARD, "1")
+    monkeypatch.setenv(NATIVE_BACKWARD, "1")
+    out = flash_attn_varlen_qkvpacked_func(x.requires_grad_(), cu, 9)
+    dout = torch.ones_like(out)
+    dout[9] = float("nan")
+    (grad,) = torch.autograd.grad(out, x, dout)
+    assert calls == [(name, 3, 17, 17) for name in ("varlen_forward", "varlen_backward")]
     assert (out[:9] == 1).all() and (out[10:] == 1).all()
+    for part in (grad[:9], grad[10:]):
+        assert torch.isfinite(part).all()
+        torch.testing.assert_close(part[:, 2], torch.ones_like(part[:, 2]))
 
 
 @pytest.mark.parametrize(
@@ -300,3 +343,63 @@ def test_native_unavailable(monkeypatch, calls):
     calls.clear()
     flash_attn_varlen_qkvpacked_func(x, cu, max(lengths))
     assert not calls and len(probes) == 1
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("single_key", [True, False])
+def test_native_constant_weights(monkeypatch, calls, dim, single_key):
+    """A one-key softmax has exactly zero dQ and dK, including masked prefixes."""
+    monkeypatch.setenv(FORWARD, "0")
+    monkeypatch.setenv(BACKWARD, "auto")
+    monkeypatch.setenv(NATIVE_BACKWARD, "1")
+    lengths = [1, 7, 8, 9, 33, 63, 64, 65]
+    keys = [1] * len(lengths) if single_key else lengths
+    q, k, v = [
+        torch.randn(sum(ns), heads, dim, device="mps", dtype=torch.float16, requires_grad=True)
+        for ns, heads in ((lengths, 4), (keys, 1), (keys, 1))
+    ]
+    out = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        _offsets(lengths),
+        _offsets(keys),
+        max(lengths),
+        max(keys),
+        causal=True,
+        window_size=(-1, -1) if single_key else (0, 0),
+    )
+    dq, dk, dv = torch.autograd.grad(out.sum(), (q, k, v))
+    assert calls == [("varlen_backward", len(lengths), sum(lengths), sum(keys))]
+    assert not dq.any() and not dk.any()
+    torch.testing.assert_close(dv, torch.full_like(dv, 4), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("count", [8, 40])
+def test_native_backward_fallback(monkeypatch, calls, count):
+    """Missing pipeline, native opt-out and global opt-out preserve the prior gradients."""
+    lengths = list(range(128, 128 + count))
+    cu = _offsets(lengths)
+    x = torch.randn(sum(lengths), 3, 1, 64, device="mps", dtype=torch.float16, requires_grad=True)
+    probes = []
+    monkeypatch.setattr(metal_backward, "_varlen_kernel", lambda *args: probes.append(args))
+    monkeypatch.setenv(FORWARD, "auto")
+    monkeypatch.setenv(NATIVE, "auto")
+    y = flash_attn_varlen_qkvpacked_func(x, cu, max(lengths), causal=True)
+    grad = torch.randn_like(y)
+
+    def run(native, global_mode):
+        calls.clear()
+        monkeypatch.setenv(NATIVE_BACKWARD, native)
+        monkeypatch.setenv(BACKWARD, global_mode)
+        return torch.autograd.grad(y, x, grad, retain_graph=True)[0]
+
+    expected = run("0", "auto")
+    assert probes == []
+    actual = run("auto", "auto")
+    assert probes == [(torch.float16, 64)]
+    assert calls == ([("dense_backward", 1, n, n) for n in lengths] if count <= 32 else [])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    disabled = run("1", "0")
+    assert not calls and len(probes) == 1
+    assert torch.isfinite(disabled).all()

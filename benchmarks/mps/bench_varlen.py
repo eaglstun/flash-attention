@@ -13,6 +13,7 @@ Usage:
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --uniform --auto-first
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed  # grouped and irregular FA2
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native # packed forward, add --auto-first to reverse
+    PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native-backward # packed training
 """
 
 import os
@@ -248,10 +249,10 @@ def packed_cases(mixed):
             yield 64, lengths, lengths, False, (256, 63)
 
 
-def packed_inputs(dim, qlens, klens, causal, window, training):
+def packed_inputs(dim, qlens, klens, causal, window, training, dtype=torch.float16):
     torch.manual_seed(15)
     inputs = [
-        torch.randn(sum(lengths), h, dim, dtype=torch.float16, device="mps", requires_grad=training)
+        torch.randn(sum(lengths), h, dim, dtype=dtype, device="mps", requires_grad=training)
         for lengths, h in ((qlens, 8), (klens, 2), (klens, 2))
     ]
     cu_q, cu_k = [
@@ -292,6 +293,7 @@ def packed_bench(mixed, auto_first=False):
                 FLASH_ATTENTION_MPS_METAL_FORWARD=mode,
                 FLASH_ATTENTION_MPS_METAL_BACKWARD=mode,
                 FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD="auto",
+                FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD="auto",
             ):
                 label = "automatic" if mode == "auto" else "PyTorch"
                 bench(f"{label} forward with LSE", lambda: forward(True), iters=7)
@@ -328,9 +330,49 @@ def native_bench(auto_first=False):
                     bench(label, lambda: forward(lse), iters=7)
 
 
+def native_backward_bench(auto_first=False):
+    """Time FA2 forward + backward while varying only packed backward dispatch."""
+    print(f"PyTorch {torch.__version__}, 8 query heads, 2 KV heads")
+    modes = [("previous", "0"), ("automatic", "auto")]
+    if auto_first:
+        modes.reverse()
+    short = list(range(128, 192))
+    for dim in (64, 128):
+        for dtype, qlens, klens, causal, window in (
+            (torch.float16, short[:16], short[:16], True, (-1, -1)),
+            (torch.float16, short, short, True, (-1, -1)),
+            (torch.float16, short, short, False, (32, 8)),
+            (torch.bfloat16, short, short[::-1], True, (-1, -1)),
+            (torch.bfloat16, list(range(1, 65)), list(range(1, 65)), False, (-1, -1)),
+        ):
+            inputs, forward = packed_inputs(
+                dim, qlens, klens, causal, window, training=True, dtype=dtype
+            )
+            grad = torch.randn_like(inputs[0])
+
+            def train():
+                return torch.autograd.grad(forward(), inputs, grad)
+
+            print(
+                f"{dtype} dim={dim} Q={qlens[0]}..{qlens[-1]} KV={klens[0]}..{klens[-1]} "
+                f"causal={causal} window={window}"
+            )
+            for label, mode in modes:
+                with patch.dict(
+                    os.environ,
+                    FLASH_ATTENTION_MPS_METAL_FORWARD="auto",
+                    FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD="auto",
+                    FLASH_ATTENTION_MPS_METAL_BACKWARD="auto",
+                    FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD=mode,
+                ):
+                    bench(label, train, iters=7)
+
+
 if __name__ == "__main__":
     sync()
-    if "--native" in sys.argv:
+    if "--native-backward" in sys.argv:
+        native_backward_bench(auto_first="--auto-first" in sys.argv)
+    elif "--native" in sys.argv:
         native_bench(auto_first="--auto-first" in sys.argv)
     elif "--uniform" in sys.argv or "--mixed" in sys.argv:
         packed_bench(mixed="--mixed" in sys.argv, auto_first="--auto-first" in sys.argv)

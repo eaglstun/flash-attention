@@ -24,6 +24,7 @@ def dispatch(monkeypatch):
     if not hasattr(torch.mps, "compile_shader"):
         pytest.skip("torch.mps.compile_shader unavailable")
     monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD", "0")
+    monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD", "0")
     calls = []
 
     def track(module, name):
@@ -152,6 +153,8 @@ def forbid_dense(monkeypatch):
     monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD", "1")
     monkeypatch.setattr(metal_forward, "varlen_forward", fail)
     monkeypatch.setattr(metal_forward, "dense_forward", fail)
+    monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD", "1")
+    monkeypatch.setattr(metal_backward, "varlen_backward", fail)
     monkeypatch.setattr(metal_backward, "dense_backward", fail)
 
 
@@ -171,6 +174,7 @@ def test_fallback(forbid_dense, monkeypatch, ql, kl, bias):
         # Tiny mixed inputs are eligible only when explicitly forced.
         monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD", "auto")
         monkeypatch.setenv(FORWARD, "auto")
+        monkeypatch.setenv("FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD", "auto")
         monkeypatch.setenv(BACKWARD, "auto")
     q, k, v = [
         torch.randn(64, 2, 64, device="mps", dtype=torch.float16, requires_grad=True)

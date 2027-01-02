@@ -77,8 +77,8 @@ def _can_pack(layout, q, k, v, mode):
 
 
 def _prefer_native(layout, need_lse, max_q, max_k):
-    # Per-shape launches dominate many short sequences. With LSE the
-    # PyTorch fallback above the group limit also pays for normalization.
+    # Both passes benefit on short, irregular inputs. Only forward
+    # with LSE avoids a separate normalizer pass on longer sequences.
     longest = max(max_q, max_k)
     if layout.batch < 8 or longest > (1024 if need_lse else 256):
         return False
@@ -165,10 +165,33 @@ def packed_forward(layout, q, k, v, cu_q, cu_k, *, causal, softmax_scale, window
 
 
 @torch.no_grad()
-def packed_backward(layout, dout, q, k, v, destinations, *, causal, softmax_scale, window_size):
+def packed_backward(
+    layout, dout, q, k, v, cu_q, cu_k, destinations, *, causal, softmax_scale, window_size
+):
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
     if not _can_pack(layout, q, k, v, mode):
         return False
+    native = os.getenv("FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD", "auto")
+    if native != "0":
+        max_q, max_k = max(layout.q_fulls), max(layout.k_fulls)
+        if native == "1" or _prefer_native(layout, need_lse=False, max_q=max_q, max_k=max_k):
+            grads = metal_backward.varlen_backward(
+                dout,
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                max_q,
+                max_k,
+                causal=causal,
+                softmax_scale=softmax_scale,
+                window_size=window_size,
+            )
+            if grads is not None:
+                for dst, grad in zip(destinations, grads):
+                    dst.copy_(grad)
+                return True
     groups = _groups(layout, q, mode, causal=causal, window_size=window_size, backward=True)
     if not groups:
         return False

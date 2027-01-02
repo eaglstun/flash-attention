@@ -1,4 +1,4 @@
-"""Tiled FA2 backward for dense self-attention and cross-attention on MPS.
+"""Tiled FA2 backward for dense and packed self-attention and cross-attention on MPS.
 
 The dQ dispatch streams K/V and accumulates unnormalized softmax weights
 w = exp(score - row_max). With Z = sum(w) and dP = dout @ V.T, it computes
@@ -15,7 +15,14 @@ import os
 
 import torch
 
-from flash_attn.mps.metal_common import compile_kernel, pack_tiles, padded_length, window_bounds
+from flash_attn.mps.metal_common import (
+    compile_kernel,
+    contiguous_buffer,
+    packed_offsets,
+    pack_tiles,
+    padded_length,
+    window_bounds,
+)
 
 
 _SOURCE = r"""
@@ -31,21 +38,31 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                      uint2 group, uint lane, int2 window) {
     const uint base = group.x * 8;
     const uint diagonal = base / B * B;
+#ifdef VARLEN
+    const uint owned = KV ? lengths.y : lengths.x;
+    if (base >= owned) return;
+#else
+    // Dense stats include padded rows read by the transposed pass.
+    const uint owned = KV ? strides.y : strides.x;
+#endif
     // x is Q and y is KV. The output side owns rows, the other side streams.
     const uint n = KV ? strides.x : strides.y;
     const uint valid = KV ? lengths.x : lengths.y;
     const ulong head = ulong(group.y) * (KV ? strides.y : strides.x);
-    a += (head + base) * D;
-    b += (head + base) * D;
-    // Flattening batch and heads preserves contiguous groups. In dQ,
-    // group.y indexes Q. In dK/dV it indexes the shared KV head.
+    a += head * D;
+    b += head * D;
+    // group.y indexes a Q head for dQ, or a shared KV head for dK/dV.
+    // Dense batches fold the batch index into that head index.
     const ulong q_row = KV ? ulong(group.y) * heads_per_kv * strides.x : head;
     const ulong kv_row = KV ? head : ulong(group.y / heads_per_kv) * n;
     stats += q_row;
     // Each 8x8 fragment spans eight features of the same eight rows.
-    // Only the 128-wide inputs are tiled. All stores remain row-major.
-    constexpr uint stride = HEAD_DIM == 128 ? 8 : HEAD_DIM;
-    constexpr uint step = HEAD_DIM == 128 ? 64 : 8;
+    // Only dense 128-wide inputs use prepacked tiles.
+#if HEAD_DIM == 128 && !defined(VARLEN)
+    constexpr uint stride = 8, step = 64;
+#else
+    constexpr uint stride = D, step = 8;
+#endif
     constexpr uint tiles = HEAD_DIM / 8;
     constexpr uint blocks = BLOCK_ROWS / 8;
     Tile acc[tiles], aux[tiles];
@@ -67,7 +84,7 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     uint end = causal && !KV ? diagonal + B : n;
     if (HAS_WINDOW) {
         begin = uint(max(0, int(base) - before)) / B * B;
-        end = uint(clamp(int(base) + 8 + after, 0, int(n)));
+        end = uint(clamp(int(base) + 8 + after, 0, int(valid)));
     }
     const uint streams = KV ? heads_per_kv : 1;
     for (uint h = 0; h < streams; ++h) {
@@ -86,14 +103,14 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
             #pragma unroll
             for (uint t = 0; t < tiles; ++t) {
                 InputTile x, y;
-                simdgroup_load(x, a + t * step, stride);
-                simdgroup_load(y, b + t * step, stride);
+                load_fragment(x, a + t * step, base, owned, D, stride, lane);
+                load_fragment(y, b + t * step, base, owned, D, stride, lane);
                 #pragma unroll
                 for (uint l = 0; l < blocks; ++l) {
                     InputTile kt, vt;
-                    const uint offset = (j + l * 8) * D + t * step;
-                    simdgroup_load(kt, lhs + offset, stride, ulong2(0), true);
-                    simdgroup_load(vt, rhs + offset, stride, ulong2(0), true);
+                    const uint first = j + l * 8;
+                    load_fragment<true>(kt, lhs + t * step, first, valid, D, stride, lane);
+                    load_fragment<true>(vt, rhs + t * step, first, valid, D, stride, lane);
                     simdgroup_multiply_accumulate(p[l], x, kt, p[l]);
                     simdgroup_multiply_accumulate(ds[l], y, vt, ds[l]);
                 }
@@ -139,7 +156,14 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                 if (KV) {
                     uint k = j + l * 8 + col(lane);
                     device const float4* rows = stats + ulong(h) * n;
+#ifdef VARLEN
+                    // Stats have no padding between documents. Masked tail
+                    // lanes must not consume the next document's normalizer.
+                    float4 u = k < valid ? rows[k] : float4(0);
+                    float4 v = k + 1 < valid ? rows[k + 1] : float4(0);
+#else
                     float4 u = rows[k], v = rows[k + 1];
+#endif
                     w = exp(s - float2(u.x, v.x)) * float2(u.y, v.y);
                     dw = w * (dp - float2(u.z, v.z));
                 } else {
@@ -155,9 +179,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                 #pragma unroll
                 for (uint l = 0; l < blocks; ++l) {
                     InputTile keys, values;
-                    uint offset = (j + l * 8) * D + t * step;
-                    simdgroup_load(keys, lhs + offset, stride);
-                    if (KV) simdgroup_load(values, rhs + offset, stride);
+                    const uint first = j + l * 8;
+                    load_fragment(keys, lhs + t * step, first, valid, D, stride, lane);
+                    if (KV) load_fragment(values, rhs + t * step, first, valid, D, stride, lane);
                     simdgroup_multiply_accumulate(acc[t], ds[l], keys, acc[t]);
                     if (KV)
                         simdgroup_multiply_accumulate(aux[t], p[l], values, aux[t]);
@@ -174,24 +198,38 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
         // KV) have zero probability mass and contribute no gradients.
         inv = HAS_WINDOW && total.x == 0.0f ? 0.0f : 1.0f / total.x;
         delta = total.y * inv;
-        if (col(lane) == 0)
+        if (col(lane) == 0 && r < owned)
             stats[r] = float4(m, inv, delta, 0);
     }
     #pragma unroll
     for (uint t = 0; t < tiles; ++t) {
         ulong offset = (head + base) * D + t * 8;
-        if (KV) simdgroup_store(aux[t], dy + offset, D);
-        else pair_of(acc[t]) -= delta * pair_of(aux[t]);
+        if (!KV) pair_of(acc[t]) -= delta * pair_of(aux[t]);
         // One key or a zero-radius window gives constant softmax weights.
         // Preserve exact zeros in dQ and dK.
         if ((HAS_TAIL && lengths.y == 1) || (HAS_WINDOW && before + after == 0))
             pair_of(acc[t]) = float2(0);
         else pair_of(acc[t]) *= scale * inv;
+#ifdef VARLEN
+        if (base + 8 > owned) {
+            if (r < owned) {
+                offset += row(lane) * D + col(lane);
+                dx[offset] = pair_of(acc[t]).x;
+                dx[offset + 1] = pair_of(acc[t]).y;
+                if (KV) {
+                    dy[offset] = pair_of(aux[t]).x;
+                    dy[offset + 1] = pair_of(aux[t]).y;
+                }
+            }
+            continue;
+        }
+#endif
+        if (KV) simdgroup_store(aux[t], dy + offset, D);
         simdgroup_store(acc[t], dx + offset, D);
     }
 }
 
-kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
+kernel void BACKWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
                            device const INPUT_TYPE* k [[buffer(1)]],
                            device const INPUT_TYPE* v [[buffer(2)]],
                            device const INPUT_TYPE* dout [[buffer(3)]],
@@ -201,14 +239,44 @@ kernel void dense_backward(device const INPUT_TYPE* q [[buffer(0)]],
                            device float4* stats [[buffer(7)]],
                            constant long* args [[buffer(8)]],
                            constant float& scale [[buffer(9)]],
+#ifdef VARLEN
+                           device const int* cu_q [[buffer(10)]],
+                           device const int* cu_k [[buffer(11)]],
+#endif
                            uint2 tid [[thread_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
     uint2 group = uint2(tid.x / 32, tid.y);
     const uint2 strides = uint2(args[0], args[1]);
+#ifdef VARLEN
+    // Each head spans all packed tokens. Slice the current document
+    // without changing the distance between adjacent heads.
+    const uint hq = args[2], hk = args[3];
+    const uint heads_per_kv = hq / hk;
+    const uint heads = args[5] ? hk : hq;
+    const uint batch = tid.y / heads;
+    group.y = tid.y % heads;
+    const uint qs = cu_q[batch], ks = cu_k[batch];
+    const uint2 lengths = uint2(cu_q[batch + 1] - qs, cu_k[batch + 1] - ks);
+    const ulong qi = ulong(qs) * D, ki = ulong(ks) * D;
+    q += qi;
+    dout += qi;
+    dq += qi;
+    stats += qs;
+    k += ki;
+    v += ki;
+    dk += ki;
+    dv += ki;
+    const int shift = int(lengths.y) - int(lengths.x);
+    const int2 window = int2(min(int(args[4]), int(lengths.y) - 1) - shift,
+                             min(int(args[6]), int(lengths.x) - 1) + shift);
+    // The signed window handles square causal and rectangular masks.
+    const bool causal = false;
+#else
     const uint2 lengths = uint2(args[2], args[3]);
     const bool causal = args[4];
     const uint heads_per_kv = args[6];
     const int2 window = int2(args[7], args[8]);
+#endif
     if (args[5])
         backward<true>(k, v, q, dout, dk, dv, stats, strides, lengths,
                        causal, scale, heads_per_kv, group, lane, window);
@@ -232,7 +300,16 @@ def _kernel(dtype, dim, length, kv_length, windowed):
 
 @functools.lru_cache(maxsize=16)
 def _compile_kernel(dtype, dim, block_rows, has_tail, windowed):
-    return compile_kernel(_SOURCE, "dense_backward", dtype, dim, block_rows, has_tail, windowed)
+    source = _SOURCE.replace("BACKWARD_NAME", "dense_backward")
+    return compile_kernel(source, "dense_backward", dtype, dim, block_rows, has_tail, windowed)
+
+
+@functools.lru_cache(maxsize=4)
+def _varlen_kernel(dtype, dim):
+    source = _SOURCE.replace("BACKWARD_NAME", "varlen_backward")
+    return compile_kernel(
+        source, "varlen_backward", dtype, dim, _block_rows(dim), True, True, varlen=True
+    )
 
 
 def _pack(t, padded):
@@ -242,8 +319,7 @@ def _pack(t, padded):
     x = t.transpose(1, 2)
     if padded != x.shape[2]:
         return torch.nn.functional.pad(x, (0, 0, 0, padded - x.shape[2])).contiguous()
-    x = x.contiguous()
-    return x.clone() if x.storage_offset() else x
+    return contiguous_buffer(x)
 
 
 def use_by_default(length, kv_length, dim, bounds):
@@ -330,3 +406,43 @@ def dense_backward(
     if pq != length or pk != kv_length:
         outputs = [x[:, :, :rows] for x, rows in zip(outputs, (length, kv_length, kv_length))]
     return tuple(x.transpose(1, 2) for x in outputs)
+
+
+def varlen_backward(dout, q, k, v, cu_q, cu_k, max_q, max_k, *, causal, softmax_scale, window_size):
+    """Compute packed fp32 gradients in two dispatches for a validated layout."""
+    total_q, heads, dim = q.shape
+    total_k, kv_heads, _ = k.shape
+    batch = cu_q.numel() - 1
+    if (
+        not heads
+        or not kv_heads
+        or heads % kv_heads
+        or k.size(-1) != dim
+        or dout.shape != q.shape
+        or any(t.dtype != q.dtype or t.device != q.device for t in (k, v, dout))
+        or max(total_q, total_k) > 2**31 - 1
+        or max(max_q, max_k) > (2**32 - 1) // dim
+    ):
+        return None
+    kernel = _varlen_kernel(q.dtype, dim)
+    if kernel is None:
+        return None
+    left, right, _ = window_bounds(max_q, max_k, causal, window_size)
+    offsets = packed_offsets(cu_q, cu_k, q.device)
+    # Each head has a single token axis. No sequence is padded to the
+    # longest length, and only the dispatch grid uses the maxima.
+    inputs = [contiguous_buffer(t.transpose(0, 1)) for t in (q, k, v, dout)]
+    outputs = [torch.empty_like(t, dtype=torch.float32) for t in inputs[:3]]
+    stats = q.new_empty((heads, total_q, 4), dtype=torch.float32)
+    for kv, (rows, h) in enumerate(((max_q, heads), (max_k, kv_heads))):
+        kernel(
+            *inputs,
+            *outputs,
+            stats,
+            [total_q, total_k, heads, kv_heads, left, kv, right],
+            float(softmax_scale if softmax_scale is not None else dim**-0.5),
+            *offsets,
+            threads=(padded_length(rows) // 8 * 32, batch * h),
+            group_size=(128, 1),
+        )
+    return tuple(x.transpose(0, 1) for x in outputs)

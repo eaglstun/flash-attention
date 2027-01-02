@@ -458,6 +458,8 @@ def varlen_bwd(
             q,
             k,
             v,
+            cu_seqlens_q,
+            cu_seqlens_k,
             (dq, dk, dv),
             causal=causal,
             softmax_scale=softmax_scale,
