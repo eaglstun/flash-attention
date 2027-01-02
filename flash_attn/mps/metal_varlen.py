@@ -6,7 +6,7 @@ from typing import NamedTuple
 import torch
 
 from flash_attn.mps import metal_backward, metal_forward
-from flash_attn.mps.metal_common import window_bounds
+from flash_attn.mps.metal_common import narrow_packed_window, window_bounds
 
 
 # Bound per-call launches. The benchmark includes 32 distinct shapes.
@@ -76,14 +76,22 @@ def _can_pack(layout, q, k, v, mode):
     )
 
 
-def _prefer_native(layout, need_lse, max_q, max_k):
-    # Both passes benefit on short, irregular inputs. Only forward
-    # with LSE avoids a separate normalizer pass on longer sequences.
+def _prefer_native(layout, need_lse, max_q, max_k, *, causal, window_size, backward_dim=None):
     longest = max(max_q, max_k)
-    if layout.batch < 8 or longest > (1024 if need_lse else 256):
+    if layout.batch < 8 or longest > 1024:
         return False
-    count = len(set(zip(layout.q_fulls, layout.k_fulls)))
-    return count >= 8 if longest <= 256 else count > _MAX_GROUPS
+    if longest <= 256:
+        return len(set(zip(layout.q_fulls, layout.k_fulls))) >= 8
+
+    # For longer sequences only replace the PyTorch path above the group
+    # cap. Requested LSE avoids a separate normalizer pass in forward.
+    if layout.batch <= _MAX_GROUPS:
+        return False
+    bounds = window_bounds(max_q, max_k, causal, window_size)
+    causal_backward = backward_dim == 64 and causal and longest <= 512
+    if not (need_lse or causal_backward or narrow_packed_window(max_q, max_k, bounds)):
+        return False
+    return len(set(zip(layout.q_fulls, layout.k_fulls))) > _MAX_GROUPS
 
 
 def _groups(layout, q, mode, *, causal, window_size, backward, need_lse=False):
@@ -115,7 +123,9 @@ def packed_forward(layout, q, k, v, cu_q, cu_k, *, causal, softmax_scale, window
     native = os.getenv("FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD", "auto")
     if native != "0":
         max_q, max_k = max(layout.q_fulls), max(layout.k_fulls)
-        if native == "1" or _prefer_native(layout, need_lse, max_q, max_k):
+        if native == "1" or _prefer_native(
+            layout, need_lse, max_q, max_k, causal=causal, window_size=window_size
+        ):
             result = metal_forward.varlen_forward(
                 q,
                 k,
@@ -174,7 +184,15 @@ def packed_backward(
     native = os.getenv("FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD", "auto")
     if native != "0":
         max_q, max_k = max(layout.q_fulls), max(layout.k_fulls)
-        if native == "1" or _prefer_native(layout, need_lse=False, max_q=max_q, max_k=max_k):
+        if native == "1" or _prefer_native(
+            layout,
+            False,
+            max_q,
+            max_k,
+            causal=causal,
+            window_size=window_size,
+            backward_dim=q.size(-1),
+        ):
             grads = metal_backward.varlen_backward(
                 dout,
                 q,

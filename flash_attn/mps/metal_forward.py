@@ -79,7 +79,7 @@ kernel void FORWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
 #endif
     k += kv;
     v += kv;
-    const uint begin = HAS_WINDOW ? uint(max(0, int(base) - before)) / B * B : 0;
+    const uint begin = HAS_WINDOW ? window_start(base, before) : 0;
     const uint end = HAS_WINDOW ? uint(clamp(int(base + 8 * groups) + after, 0, int(nk))) : nk;
     Tile acc[groups][tiles];
     float m[groups], sum[groups];
