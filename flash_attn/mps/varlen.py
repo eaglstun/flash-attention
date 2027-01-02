@@ -5,9 +5,8 @@ One differentiable driver around the dense core
 
 - FA2 first tries native or grouped Metal on fully used packed inputs. It
   reuses the parsed layout here for the PyTorch fallback in either pass.
-- the FA4 ``flash_attn.cute.interface`` seam (``fa4_backend.py``) calls it
-  directly — every op here (index gather/scatter, ``F.pad``) is
-  differentiable, so autograd provides the backward.
+- FA4 also tries native packed Metal. Other inputs keep this differentiable
+  driver and its PyTorch autograd graph.
 
 Two execution strategies (Phase 3a, docs/apple_silicon/BENCHMARKS.md):
 
@@ -288,7 +287,7 @@ def mps_flash_attn_varlen(
     (batched q), with ``-inf`` on fully-masked / unused rows.
 
     ``_force_batched`` pins the strategy (tests and benchmarks only).
-    ``_layout`` lets FA2 reuse the boundary readback after a Metal fallback.
+    ``_layout`` lets both APIs reuse the boundary readback after a Metal fallback.
     """
     if _layout is None:
         _layout = varlen_layout(q, k, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)

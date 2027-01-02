@@ -36,7 +36,7 @@ ALiBi in the forward, learnable sinks, fp32 and gradients through LSE.
 | Seam                                    | Entry points                                                                                                            | Adapter                                                                                                                                         |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | **FA2** — what third-party code imports | `from flash_attn import flash_attn_func, flash_attn_varlen_func, flash_attn_qkvpacked_func, …, flash_attn_with_kvcache` | `flash_attn/mps/fa2_backend.py` (implements the five-function `flash_attn_2_cuda` ABI: `fwd`, `bwd`, `varlen_fwd`, `varlen_bwd`, `fwd_kvcache`) |
-| **FA4** — the modern API                | `from flash_attn.cute import flash_attn_func, flash_attn_varlen_func`                                                   | `flash_attn/mps/fa4_backend.py` (dispatch above the autograd.Function; autograd provides the backward)                                          |
+| **FA4** — the modern API                | `from flash_attn.cute import flash_attn_func, flash_attn_varlen_func`                                                   | `flash_attn/mps/fa4_backend.py` (packed Metal autograd or the differentiable PyTorch driver)                                          |
 
 ## The one deliberate behavioral divergence: masked-row `lse`
 
@@ -50,7 +50,8 @@ generation:
 | FA2 (`flash_attn.flash_attn_interface`) | **`+inf`**                 | CUDA kernel, non-split path (`csrc/flash_attn/src/softmax.h:180`) |
 | FA4 (`flash_attn.cute`)                 | **`-inf`**                 | CuTe kernel (`flash_attn/cute/softmax.py:225`)                    |
 
-The core natively emits `-inf`; the FA2 adapter flips the sign. `out` is
+The PyTorch core emits `-inf` and the FA2 adapter flips the sign. Packed
+Metal writes the requested sign directly. `out` is
 exactly `0` on those rows in both seams, gradients are exactly `0`, and no NaN
 appears anywhere, forward or backward. Pinned by
 `tests/mps/test_fa2_seam.py::test_fa2_lse_masked_rows_plus_inf` and
@@ -84,12 +85,12 @@ appears anywhere, forward or backward. Pinned by
 
 | Feature                                                                                                                                                                                       | Status  | Notes                                                                                                                                   |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| forward + backward, fp16 / bf16 / fp32                                                                                                                                                        | ✅ / 🟡 | same core, same caveats: split forward + SDPA-powered Q-chunked recompute backward for fp16/bf16 (Phase 3b), manual recompute otherwise |
+| forward + backward, fp16 / bf16 / fp32                                                                                                                                                        | ✅ / 🟡 | Eligible packed FP16/BF16 batches use [Metal](#fa4-packed-metal). The PyTorch core covers other inputs. |
 | `(out, lse)` 2-tuple contract (also when `return_lse=False` → `(out, None)`)                                                                                                                  | ✅      |                                                                                                                                         |
 | causal, GQA/MQA, `window_size` (None or -1 = unbounded, other negative values are offsets) | ✅      |                                                                                                                                         |
 | softcap, `learnable_sink`, custom `softmax_scale`                                                                                                                                             | ✅      |                                                                                                                                         |
-| gradients through `lse` (dlse)                                                                                                                                                                | ✅      | the dispatch sits above the autograd.Function; `MPSFlashAttnFunc` propagates dlse                                                       |
-| varlen: packed 3D + `cu_seqlens_{q,k}` (± `seqused_{q,k}` caps)                                                                                                                               | 🟡      | batched by default with the Phase-3a driver (per-sequence loop kept for skew); `lse` is `(nheads, total_q)`                             |
+| gradients through `lse` (dlse)                                                                                                                                                                | ✅      | Both native packed Metal and PyTorch propagate gradients through LSE.                                                       |
+| varlen: packed 3D + `cu_seqlens_{q,k}` (± `seqused_{q,k}` caps)                                                                                                                               | 🟡      | Native packed Metal or the PyTorch driver. LSE has shape `(nheads, total_q)`.                             |
 | varlen: batched 4D + `seqused_{q,k}`                                                                                                                                                          | 🟡      | rows past `seqused_q` are zero-filled with `lse = -inf`                                                                                 |
 | `num_splits`, `pack_gqa`, `deterministic`, `max_seqlen_*`, `min_seqlen_k`                                                                                                                     | ✅      | accepted and ignored (perf hints)                                                                                                       |
 | `score_mod` / `mask_mod` / `aux_tensors` / `aux_scalars`                                                                                                                                      | ❌      | raises — these are **cute-typed JIT callables**; they cannot run on torch tensors                                                       |
@@ -122,8 +123,8 @@ See the [uniform packed benchmarks](BENCHMARKS.md#uniform-packed-batches).
 All three FA2 varlen APIs choose forward and backward independently. For
 Metal, cumulative offsets must start at zero, cover the entire token buffer
 and have positive increments. Empty sequences, keys clipped by `seqused_k`,
-ALiBi and softcap use the PyTorch driver. FA4 continues to use PyTorch for
-packed inputs.
+ALiBi and softcap use the PyTorch driver. [FA4](#fa4-packed-metal)
+shares the native packed kernels and uses its own training selection.
 
 For both passes, a **narrow window** spans at most a quarter of the
 smaller of the maximum Q and KV lengths. Count the aligned key in the
@@ -200,6 +201,48 @@ the measured length thresholds. The default is `auto`.
 If the native shader or its lane layout check is unavailable, FA2 tries
 grouped backward. See the [training benchmarks](BENCHMARKS.md#native-packed-backward).
 
+### FA4 packed Metal
+
+Use the FA4 function with three packed tensors in `[token, head, feature]`
+order. Pass the cumulative document boundaries as keyword arguments.
+The result is always a pair. The second element is `None` unless requested.
+
+```python
+from flash_attn.cute import flash_attn_varlen_func
+
+out, lse = flash_attn_varlen_func(
+    q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+    causal=True, return_lse=True,
+)
+```
+
+The FA4 Metal path supports FP16 and BF16 at head dimensions 64 and 128. All spans
+must be positive and fully used. Each KV head may serve multiple query
+heads. Inference follows the [native forward table](#native-packed-forward).
+Training uses Metal when **both** that table and the
+[backward table](#native-packed-backward) select the batch. For example,
+eight distinct length pairs up to 256 tokens qualify. Longer batches
+with at least 33 distinct pairs qualify through 1,024 tokens with a
+narrow window. The same four Metal environment switches apply to both APIs.
+Disabling either native pass keeps training on PyTorch.
+
+The two Metal backward launches handle gradients through `out`, `lse`
+or both. The log-sum-exp gradient contributes to Q and K only. This
+also holds when a query sees exactly one key. Fully masked rows return
+zero output, FP32 LSE of `-inf` and zero query gradients. A missing backward
+pipeline triggers PyTorch recomputation with both incoming gradients.
+
+The Metal backward computes first derivatives. With `create_graph=True`,
+the adapter delegates to PyTorch. On the tested PyTorch 2.16.0 build,
+a second derivative through MPS efficient attention raised an error for
+`aten::_scaled_dot_product_efficient_attention_backward`.
+
+FA4 keeps the original PyTorch path for dense or batched inputs, clipped
+`seqused_q` or `seqused_k`, empty documents, sinks, softcap, negative
+window offsets other than the unbounded `-1`, and batches outside the
+native policy. Grouped dense dispatch remains specific to FA2.
+See the [FA4 benchmarks](BENCHMARKS.md#fa4-packed-metal).
+
 ### Grouped forward and backward
 
 [The grouped adapter](../../flash_attn/mps/metal_varlen.py) collects
@@ -228,7 +271,7 @@ PyTorch recomputes the whole pass. See the [grouped benchmarks](BENCHMARKS.md#mi
 The [FA2 forward kernel](../../flash_attn/mps/metal_forward.py) handles dense
 fp16 and bf16 inputs with padded head dimension 64 or 128. It supports MHA,
 GQA and MQA, including packed tensors, unequal Q and KV lengths, causal masks
-and sliding windows. ALiBi, softcap, KV cache and FA4 keep their
+and sliding windows. ALiBi, softcap, KV cache and dense FA4 keep their
 existing paths.
 
 At head dimension 64 each SIMD group processes eight queries. At dimension
@@ -270,7 +313,7 @@ fp16 and bf16 multi-head, grouped-query (GQA) and multi-query (MQA) attention.
 Q and the output gradient must match. K and V must match each other and
 share Q's batch size, head dimension, dtype and device. The number of KV
 heads must divide the query head count. Q and KV can have any positive
-lengths. ALiBi, softcap and FA4 use their existing implementations.
+lengths. ALiBi, softcap and dense FA4 use their existing implementations.
 
 For **cross-attention**, the last query aligns with the last key. Query
 `i` aligns with key `c = i + kv_length - q_length` before any padding.
@@ -417,7 +460,12 @@ rounding differences on partial tiles.
 
 ## Verification
 
-With the longer packed kernels on an M4 Max, PyTorch 2.16.0 and Python
+For FA4 packed Metal, 1,092 focused tests passed on an M4 Max, including
+64 cases in `tests/mps/test_fa4_packed_metal.py`. The new cases compare
+output, LSE and gradients with CPU references and exercise the PyTorch
+fallback when a native pipeline is unavailable.
+
+In an earlier run with the longer packed kernels on an M4 Max, PyTorch 2.16.0 and Python
 3.12, all 1,720 CPU/MPS tests passed. A separate selection of 44 upstream
 FA2 cases covering packed QKV and zero-length sequences passed with
 automatic dispatch and again with both native packed switches set to `1`.

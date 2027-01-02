@@ -4565,9 +4565,8 @@ def flash_attn_varlen_func(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
     if v.device.type == "mps":
-        # Apple Silicon: dispatch to the torch-based MPS core (differentiable, so
-        # autograd provides the backward). Same (out, lse) 2-tuple contract as
-        # the CUDA path. See docs/apple_silicon/MPS_STATUS.md.
+        # The MPS adapter selects packed Metal or PyTorch and preserves
+        # gradients through both outputs. See docs/apple_silicon/MPS_STATUS.md.
         from flash_attn.mps.fa4_backend import fa4_mps_flash_attn_varlen_func
 
         return fa4_mps_flash_attn_varlen_func(

@@ -1,4 +1,4 @@
-"""Select native packed or grouped dense Metal kernels for FA2 on MPS."""
+"""Select native packed or grouped dense Metal kernels for packed attention on MPS."""
 
 import os
 from typing import NamedTuple
@@ -66,10 +66,9 @@ def _group_spans(layout):
     return pairs.values()
 
 
-def _can_pack(layout, q, k, v, mode):
+def can_pack(layout, q, k, v):
     return (
-        mode != "0"
-        and q.device.type == "mps"
+        q.device.type == "mps"
         and q.dtype in (torch.float16, torch.bfloat16)
         and q.size(-1) in (64, 128)
         and layout.fully_packed(q, k, v)
@@ -92,6 +91,22 @@ def _prefer_native(layout, need_lse, max_q, max_k, *, causal, window_size, backw
     if not (need_lse or causal_backward or narrow_packed_window(max_q, max_k, bounds)):
         return False
     return len(set(zip(layout.q_fulls, layout.k_fulls))) > _MAX_GROUPS
+
+
+def native_lengths(layout, *, causal, window_size, need_lse=False, backward_dim=None):
+    """Choose native packed dispatch for an eligible layout in either API."""
+    direction = "FORWARD" if backward_dim is None else "BACKWARD"
+    if os.getenv(f"FLASH_ATTENTION_MPS_METAL_{direction}") == "0":
+        return None
+    mode = os.getenv(f"FLASH_ATTENTION_MPS_METAL_VARLEN_{direction}", "auto")
+    if mode == "0":
+        return None
+    maxima = max(layout.q_fulls), max(layout.k_fulls)
+    if mode == "1" or _prefer_native(
+        layout, need_lse, *maxima, causal=causal, window_size=window_size, backward_dim=backward_dim
+    ):
+        return maxima
+    return None
 
 
 def _groups(layout, q, mode, *, causal, window_size, backward, need_lse=False):
@@ -118,29 +133,24 @@ def _groups(layout, q, mode, *, causal, window_size, backward, need_lse=False):
 
 def packed_forward(layout, q, k, v, cu_q, cu_k, *, causal, softmax_scale, window_size, need_lse):
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_FORWARD", "auto")
-    if not _can_pack(layout, q, k, v, mode):
+    if mode == "0" or not can_pack(layout, q, k, v):
         return None
-    native = os.getenv("FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD", "auto")
-    if native != "0":
-        max_q, max_k = max(layout.q_fulls), max(layout.k_fulls)
-        if native == "1" or _prefer_native(
-            layout, need_lse, max_q, max_k, causal=causal, window_size=window_size
-        ):
-            result = metal_forward.varlen_forward(
-                q,
-                k,
-                v,
-                cu_q,
-                cu_k,
-                max_q,
-                max_k,
-                causal=causal,
-                softmax_scale=softmax_scale,
-                window_size=window_size,
-                need_lse=need_lse,
-            )
-            if result is not None:
-                return result
+    lengths = native_lengths(layout, causal=causal, window_size=window_size, need_lse=need_lse)
+    if lengths is not None:
+        result = metal_forward.varlen_forward(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            *lengths,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            window_size=window_size,
+            need_lse=need_lse,
+        )
+        if result is not None:
+            return result
 
     groups = _groups(
         layout, q, mode, causal=causal, window_size=window_size, backward=False, need_lse=need_lse
@@ -179,37 +189,28 @@ def packed_backward(
     layout, dout, q, k, v, cu_q, cu_k, destinations, *, causal, softmax_scale, window_size
 ):
     mode = os.getenv("FLASH_ATTENTION_MPS_METAL_BACKWARD", "auto")
-    if not _can_pack(layout, q, k, v, mode):
+    if mode == "0" or not can_pack(layout, q, k, v):
         return False
-    native = os.getenv("FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD", "auto")
-    if native != "0":
-        max_q, max_k = max(layout.q_fulls), max(layout.k_fulls)
-        if native == "1" or _prefer_native(
-            layout,
-            False,
-            max_q,
-            max_k,
+    lengths = native_lengths(
+        layout, causal=causal, window_size=window_size, backward_dim=q.size(-1)
+    )
+    if lengths is not None:
+        grads = metal_backward.varlen_backward(
+            dout,
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            *lengths,
             causal=causal,
+            softmax_scale=softmax_scale,
             window_size=window_size,
-            backward_dim=q.size(-1),
-        ):
-            grads = metal_backward.varlen_backward(
-                dout,
-                q,
-                k,
-                v,
-                cu_q,
-                cu_k,
-                max_q,
-                max_k,
-                causal=causal,
-                softmax_scale=softmax_scale,
-                window_size=window_size,
-            )
-            if grads is not None:
-                for dst, grad in zip(destinations, grads):
-                    dst.copy_(grad)
-                return True
+        )
+        if grads is not None:
+            for dst, grad in zip(destinations, grads):
+                dst.copy_(grad)
+            return True
     groups = _groups(layout, q, mode, causal=causal, window_size=window_size, backward=True)
     if not groups:
         return False

@@ -1,6 +1,7 @@
 # FlashAttention on Apple Silicon — Benchmarks
 
-See [longer packed batches](#longer-packed-batches),
+See [FA4 packed Metal](#fa4-packed-metal) for forward and training results
+with gradients through log-sum-exp. See [longer packed batches](#longer-packed-batches),
 [native packed backward](#native-packed-backward), [native packed forward](#native-packed-forward),
 [grouped](#mixed-length-packed-batches) and
 [uniform packed batches](#uniform-packed-batches) for FA2 varlen timings,
@@ -1274,3 +1275,55 @@ each of ten steps and gradients stayed finite. Median step time after
 three warmups fell from 68.87 to 15.49 ms for FP16 self-attention at
 dimension 64 and from 124.04 to 35.68 ms for BF16 cross-attention at
 dimension 128.
+
+### FA4 packed Metal
+
+On an M4 Max with PyTorch 2.16.0, a ten-step FA4 training check used
+40 documents of 128 through 167 tokens, four query heads, one KV head
+and causal attention. The model projected 32 input features and optimized
+a squared-error loss on the output plus 0.01 times the mean LSE with
+fully masked rows zeroed. Both runs used identical initial weights, data
+and SGD settings. Gradients stayed finite and the loss fell every step.
+
+| Optimizer step | PyTorch | Automatic Metal |
+| --- | ---: | ---: |
+| FP16 self-attention, head dimension 64 | 8.94 ms | 2.88 ms |
+| BF16 cross-attention, head dimension 128 | 11.40 ms | 4.62 ms |
+
+These are medians of the last seven steps. The benchmark below measures
+**attention only** through `flash_attn.cute.flash_attn_varlen_func` with
+eight query heads and two KV heads. Each of the 40 documents has a
+different integer Q length. FP16 uses matching KV lengths and BF16
+reverses them. The shorter batches are causal. Longer batches use
+`window_size=(64, 8)`.
+
+Inference requests LSE under `torch.no_grad()`. Training measures forward
+and `torch.autograd.grad`, either without requesting LSE or with gradients
+on both outputs. The PyTorch baseline disables both native packed passes.
+[Automatic selection](MPS_STATUS.md#fa4-packed-metal) uses one Metal
+attention launch for forward and two for backward.
+
+Each cell spans the medians from two runs in milliseconds. The runs
+began in opposite orders and alternated the order of paired calls, with
+three warmups and seven synchronized measurements per mode. Timing
+varied with machine load. The script prints interquartile ranges too.
+
+| Type | Head dim | Q lengths | Workload | PyTorch | Automatic Metal |
+| --- | ---: | --- | --- | ---: | ---: |
+| FP16 | 64 | 128–167 | Inference with LSE | 4.57–4.71 | 1.01–1.04 |
+| FP16 | 64 | 128–167 | Train on output | 9.32–17.07 | 2.89–2.96 |
+| FP16 | 64 | 128–167 | Train on both | 30.88–37.12 | 2.85 |
+| FP16 | 64 | 473–512 | Inference with LSE | 20.44–23.52 | 1.81–1.92 |
+| FP16 | 64 | 473–512 | Train on output | 66.50–70.71 | 7.88–12.83 |
+| FP16 | 64 | 473–512 | Train on both | 129.67–152.33 | 7.91–8.18 |
+| BF16 | 128 | 128–167 | Inference with LSE | 6.99–8.21 | 1.56–1.68 |
+| BF16 | 128 | 128–167 | Train on output | 18.28–18.93 | 7.30–7.66 |
+| BF16 | 128 | 128–167 | Train on both | 42.09–44.66 | 6.85–8.02 |
+| BF16 | 128 | 473–512 | Inference with LSE | 39.34–39.35 | 3.48–3.51 |
+| BF16 | 128 | 473–512 | Train on output | 92.99–101.49 | 33.24–41.35 |
+| BF16 | 128 | 473–512 | Train on both | 213.60–216.92 | 30.13–34.63 |
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --fa4
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --fa4 --auto-first
+```

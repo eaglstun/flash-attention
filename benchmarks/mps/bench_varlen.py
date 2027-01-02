@@ -15,6 +15,7 @@ Usage:
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native # packed forward, add --auto-first to reverse
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native-backward # packed training
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --long # longer packed training
+    PYTHONPATH=. python benchmarks/mps/bench_varlen.py --fa4  # packed FA4, including LSE gradients
 """
 
 import os
@@ -250,7 +251,7 @@ def packed_cases(mixed):
             yield 64, lengths, lengths, False, (256, 63)
 
 
-def packed_inputs(dim, qlens, klens, causal, window, training, dtype=torch.float16):
+def packed_inputs(dim, qlens, klens, causal, window, training, dtype=torch.float16, *, fa4=False):
     torch.manual_seed(15)
     inputs = [
         torch.randn(sum(lengths), h, dim, dtype=dtype, device="mps", requires_grad=training)
@@ -260,6 +261,21 @@ def packed_inputs(dim, qlens, klens, causal, window, training, dtype=torch.float
         torch.tensor([0, *lengths], device="mps", dtype=torch.int32).cumsum(0, dtype=torch.int32)
         for lengths in (qlens, klens)
     ]
+
+    if fa4:
+        from flash_attn.cute import flash_attn_varlen_func as fa4_varlen
+
+        def forward(lse=False):
+            return fa4_varlen(
+                *inputs,
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k=cu_k,
+                causal=causal,
+                window_size=window,
+                return_lse=lse,
+            )
+
+        return inputs, forward
 
     def forward(lse=False):
         return flash_attn_varlen_func(
@@ -393,32 +409,71 @@ def long_bench(auto_first=False):
                     f"{dtype} dim={dim} Q={qlens[0]}..{qlens[-1]} KV={klens[0]}..{klens[-1]} "
                     f"causal={causal} window={window}"
                 )
-                torch.mps.empty_cache()
-                times = {"0": [], "auto": []}
-                modes = list(times)
-                if auto_first:
-                    modes.reverse()
-                for i in range(10):
-                    for mode in modes:
-                        with patch.dict(
-                            os.environ,
-                            FLASH_ATTENTION_MPS_METAL_FORWARD="auto",
-                            FLASH_ATTENTION_MPS_METAL_BACKWARD="auto",
-                            FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD=mode,
-                            FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD=mode,
-                        ):
-                            sample = time_op(train, iters=1, warmup=0)
-                            if i >= 3:
-                                times[mode].extend(sample)
-                    modes.reverse()
-                for mode, label in (("0", "previous"), ("auto", "automatic")):
-                    med, iqr = median_iqr(times[mode])
-                    print(f"  {label} {med * 1e3:.2f} ms (iqr {iqr * 1e3:.2f}, n=7)")
+                paired_bench(train, auto_first)
+
+
+def paired_bench(fn, auto_first):
+    """Alternate the previous PyTorch path and automatic packed dispatch."""
+    torch.mps.empty_cache()
+    times = {"0": [], "auto": []}
+    modes = list(times)
+    if auto_first:
+        modes.reverse()
+    for i in range(10):
+        for mode in modes:
+            with patch.dict(
+                os.environ,
+                FLASH_ATTENTION_MPS_METAL_FORWARD="auto",
+                FLASH_ATTENTION_MPS_METAL_BACKWARD="auto",
+                FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD=mode,
+                FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD=mode,
+            ):
+                sample = time_op(fn, iters=1, warmup=0)
+                if i >= 3:
+                    times[mode].extend(sample)
+        modes.reverse()
+    for mode, label in (("0", "previous"), ("auto", "automatic")):
+        med, iqr = median_iqr(times[mode])
+        print(f"  {label} {med * 1e3:.2f} ms (iqr {iqr * 1e3:.2f}, n=7)")
+
+
+def fa4_bench(auto_first=False):
+    """Time FA4 inference and training with gradients on one or both outputs."""
+    print(f"PyTorch {torch.__version__}, FA4, 8 query heads, 2 KV heads")
+    for dim, dtype in ((64, torch.float16), (128, torch.bfloat16)):
+        for longest, window in ((167, (-1, -1)), (512, (64, 8))):
+            qlens = list(range(longest - 39, longest + 1))
+            klens = qlens if dim == 64 else qlens[::-1]
+            causal = window[0] == -1
+            inputs, forward = packed_inputs(
+                dim, qlens, klens, causal, window, True, dtype, fa4=True
+            )
+            dout = torch.randn_like(inputs[0])
+            dlse = torch.randn(8, sum(qlens), device="mps", dtype=torch.float32)
+
+            @torch.no_grad()
+            def inference():
+                return forward(True)
+
+            def train():
+                return torch.autograd.grad(forward()[0], inputs, dout)
+
+            def train_both():
+                return torch.autograd.grad(forward(True), inputs, (dout, dlse))
+
+            for fn in (inference, train, train_both):
+                print(
+                    f"{dtype} dim={dim} Q={qlens[0]}..{qlens[-1]} KV={klens[0]}..{klens[-1]} "
+                    f"causal={causal} window={window} {fn.__name__}"
+                )
+                paired_bench(fn, auto_first)
 
 
 if __name__ == "__main__":
     sync()
-    if "--long" in sys.argv:
+    if "--fa4" in sys.argv:
+        fa4_bench("--auto-first" in sys.argv)
+    elif "--long" in sys.argv:
         long_bench("--auto-first" in sys.argv)
     elif "--native-backward" in sys.argv:
         native_backward_bench(auto_first="--auto-first" in sys.argv)

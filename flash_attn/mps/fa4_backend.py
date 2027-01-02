@@ -1,10 +1,9 @@
 """MPS backend for the FA4 (``flash_attn.cute``) public API.
 
 ``flash_attn.cute.interface.flash_attn_func`` / ``flash_attn_varlen_func``
-dispatch here for MPS tensors, ABOVE their ``autograd.Function``s — everything
-below is differentiable torch (the shared core ``flash_attn/mps/core.py`` and
-the varlen driver ``flash_attn/mps/varlen.py``), so autograd provides the
-backward.
+dispatch here for MPS tensors before entering CUDA autograd. Eligible
+packed batches use the shared Metal kernels. The differentiable PyTorch
+driver handles other layouts and features.
 
 Contract preserved from the CUDA path:
 
@@ -27,8 +26,9 @@ from typing import Optional, Tuple
 
 import torch
 
-from flash_attn.mps.core import mps_flash_attn_func
-from flash_attn.mps.varlen import mps_flash_attn_varlen
+from flash_attn.mps import metal_backward, metal_forward, metal_varlen
+from flash_attn.mps.core import _window_ints, mps_flash_attn_func
+from flash_attn.mps.varlen import mps_flash_attn_varlen, varlen_layout
 
 __all__ = ["fa4_mps_flash_attn_func", "fa4_mps_flash_attn_varlen_func"]
 
@@ -116,6 +116,75 @@ def fa4_mps_flash_attn_func(
     )
 
 
+class _PackedMetal(torch.autograd.Function):
+    """FA4 packed outputs share one backward, including gradients through LSE."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, cu_q, cu_k, layout, lengths, options, return_lse):
+        result = metal_forward.varlen_forward(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            *lengths,
+            **options,
+            need_lse=return_lse,
+            negative_empty_lse=True,
+        )
+        if result is None:
+            # Let the caller build the original differentiable graph outside forward.
+            return None, None
+        # Inference tensors (often cached offsets) lack version counters
+        # and cannot be saved by autograd. Snapshot just those tensors.
+        if any(ctx.needs_input_grad[:3]):
+            ctx.save_for_backward(
+                *(x.clone() if x.is_inference() else x for x in (q, k, v, cu_q, cu_k))
+            )
+        ctx.layout = layout
+        ctx.lengths = lengths
+        ctx.options = options
+        ctx.set_materialize_grads(False)
+        return result
+
+    @staticmethod
+    def backward(ctx, dout, dlse):
+        q, k, v, cu_q, cu_k = ctx.saved_tensors
+        if dout is None:
+            dout = torch.zeros_like(q)
+        grads = None
+        if not torch.is_grad_enabled():
+            grads = metal_backward.varlen_backward(
+                dout,
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                *ctx.lengths,
+                **ctx.options,
+                dlse=dlse,
+            )
+        if grads is None:
+            # A missing backward pipeline must not drop either output's gradient.
+            # Reuse the validated offsets and keep the original graph for higher derivatives.
+            create_graph = torch.is_grad_enabled()
+            with torch.enable_grad():
+                inputs = [
+                    x.view_as(x)
+                    if create_graph and x.requires_grad
+                    else x.detach().requires_grad_()
+                    for x in (q, k, v)
+                ]
+                out, lse = mps_flash_attn_varlen(
+                    *inputs, _layout=ctx.layout, return_lse=dlse is not None, **ctx.options
+                )
+                outputs = (out,) if dlse is None else (out, lse)
+                upstream = (dout,) if dlse is None else (dout, dlse)
+                grads = torch.autograd.grad(outputs, inputs, upstream, create_graph=create_graph)
+        return tuple(g.to(q.dtype) for g in grads) + (None,) * 6
+
+
 def fa4_mps_flash_attn_varlen_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -188,12 +257,40 @@ def fa4_mps_flash_attn_varlen_func(
             learnable_sink=learnable_sink,
             return_lse=return_lse,
         )
+    layout = varlen_layout(q, k, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
+    window = _window_ints(window)
+    # FA4 treats negative sides other than -1 as offsets. Metal treats
+    # every negative side as unbounded. The resolver already removed -1.
+    if (
+        softcap == 0.0
+        and learnable_sink is None
+        and not isinstance(softmax_scale, torch.Tensor)
+        and all(side is None or side >= 0 for side in window)
+        and metal_varlen.can_pack(layout, q, k, v)
+        and cu_seqlens_q.dtype in (torch.int32, torch.int64)
+        and cu_seqlens_k.dtype in (torch.int32, torch.int64)
+    ):
+        lengths = metal_varlen.native_lengths(
+            layout, causal=causal, window_size=window, need_lse=return_lse
+        )
+        # Keep PyTorch's saved forward graph when its backward is preferred.
+        training = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))
+        if lengths is not None and training:
+            lengths = metal_varlen.native_lengths(
+                layout, causal=causal, window_size=window, backward_dim=q.size(-1)
+            )
+        if lengths is not None:
+            options = dict(causal=causal, window_size=window, softmax_scale=softmax_scale)
+            out, lse = _PackedMetal.apply(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, layout, lengths, options, return_lse
+            )
+            if out is not None:
+                return out, lse
     return mps_flash_attn_varlen(
         q,
         k,
         v,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
+        _layout=layout,
         seqused_q=seqused_q,
         seqused_k=seqused_k,
         softmax_scale=softmax_scale,
