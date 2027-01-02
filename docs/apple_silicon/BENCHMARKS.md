@@ -1,6 +1,7 @@
 # FlashAttention on Apple Silicon — Benchmarks
 
-See [native packed backward](#native-packed-backward), [native packed forward](#native-packed-forward),
+See [longer packed batches](#longer-packed-batches),
+[native packed backward](#native-packed-backward), [native packed forward](#native-packed-forward),
 [grouped](#mixed-length-packed-batches) and
 [uniform packed batches](#uniform-packed-batches) for FA2 varlen timings,
 [head dimension 128 tuning](#tuning-head-dimension-128) for dense Metal
@@ -1215,3 +1216,61 @@ an SGD update. Both runs started from identical weights and used the same
 at every step and gradients stayed finite. Median step time after three
 warmups fell from 12.03 to 6.77 ms for FP16 self-attention at dimension 64
 and from 16.04 to 9.89 ms for BF16 cross-attention at dimension 128.
+
+### Longer packed batches
+
+On an M4 Max with PyTorch 2.16.0, the largest gains came from narrow
+sliding windows. For 40 documents of 985 through 1,024 tokens, the
+packed kernels skip masked tiles and can read contiguous inputs without
+transposing them for backward. At head dimension 128, backward streams
+32 rows per block for these windows, halving the number of score and
+score-gradient tiles held at once.
+
+The table measures `flash_attn_varlen_func` and `torch.autograd.grad`
+together, with eight query heads and two KV heads, without LSE. Each
+integer Q length occurs once. FP16 uses matching KV lengths. BF16
+cross-attention reverses the KV lengths. Local uses `window_size=(64, 8)`.
+Causal uses the entire visible prefix. Previous disables both native
+packed passes, giving PyTorch for these batches above the group cap.
+Automatic uses Metal for both local passes and only for backward in
+the causal rows.
+
+Times are milliseconds. Each range spans two medians from runs that
+started in opposite orders. Each run alternated the order of paired calls
+on identical inputs, with three warmups and seven synchronized measurements
+per mode. Other workloads were active on this Mac, so use the paired
+comparisons within each row. The script also reports interquartile ranges.
+
+| Head dim | Type | Q lengths | Mask | Previous | Automatic |
+| ---: | --- | --- | --- | ---: | ---: |
+| 64 | FP16 | 473–512 | Local | 75.86–76.75 | 15.52–17.66 |
+| 64 | FP16 | 985–1,024 | Local | 243.92–253.49 | 39.14–41.99 |
+| 64 | FP16 | 473–512 | Causal | 63.41–64.72 | 31.36–43.13 |
+| 64 | BF16 | 473–512 | Local | 71.37–72.70 | 13.95–19.00 |
+| 64 | BF16 | 985–1,024 | Local | 222.82–261.71 | 46.02–46.18 |
+| 64 | BF16 | 473–512 | Causal | 69.95–76.34 | 42.41–43.88 |
+| 128 | FP16 | 473–512 | Local | 126.52–129.86 | 33.49–38.95 |
+| 128 | FP16 | 985–1,024 | Local | 407.36–424.08 | 71.32–74.80 |
+| 128 | BF16 | 473–512 | Local | 128.61–146.25 | 38.21–39.45 |
+| 128 | BF16 | 985–1,024 | Local | 414.74–427.25 | 72.85–73.89 |
+
+For wider masks, the gain shrank or disappeared. In an exploratory run
+with 33 distinct FP16 lengths ending at 1,024, forcing causal backward
+at dimension 128 increased combined time from 292.98 to 323.84 ms.
+At dimension 64 the change was small (176.08 to 171.36 ms).
+[Automatic selection](MPS_STATUS.md#native-packed-backward) keeps the
+previous path for both cases.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --long
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --long --auto-first
+```
+
+A separate **optimizer-step check** used a linear projection from 32
+features, four query heads, one KV head, the same local window, a
+squared-error loss and SGD. Both modes started with identical weights
+and used the same 40 documents of 985 through 1,024 tokens. Loss fell at
+each of ten steps and gradients stayed finite. Median step time after
+three warmups fell from 68.87 to 15.49 ms for FP16 self-attention at
+dimension 64 and from 124.04 to 35.68 ms for BF16 cross-attention at
+dimension 128.

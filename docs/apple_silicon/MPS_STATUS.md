@@ -23,7 +23,7 @@ and skips the CUDA extension and submodules.
 The MPS backend shares a PyTorch implementation across FA2 and FA4 in
 `flash_attn/mps/core.py`. FA2 can independently select a
 [fused Metal forward](#fused-metal-forward) and [backward](#fused-metal-backward)
-for long dense sequences. Short [packed batches](#mixed-length-packed-batches)
+for long dense sequences. Mixed-length [packed batches](#mixed-length-packed-batches)
 also have native forward and backward kernels. Both passes accumulate in fp32 and use CPU
 references for gradient tests in `tests/mps/`.
 
@@ -125,6 +125,12 @@ and have positive increments. Empty sequences, keys clipped by `seqused_k`,
 ALiBi and softcap use the PyTorch driver. FA4 continues to use PyTorch for
 packed inputs.
 
+For both passes, a **narrow window** spans at most a quarter of the
+smaller of the maximum Q and KV lengths. Count the aligned key in the
+span (`left + 1 + right`). Causal attention sets the right radius to zero.
+For example, with both maxima at 512, `window_size=(95, 32)` spans 128
+keys and qualifies. The kernels apply each document's own mask.
+
 ### Native packed forward
 
 The [packed forward kernel](../../flash_attn/mps/metal_forward.py) reads
@@ -143,7 +149,7 @@ Lengths are actual maxima across both Q and KV.
 | Longest sequence | Distinct (Q length, KV length) pairs | Native forward |
 | --- | --- | --- |
 | Up to 256 tokens | At least 8 | With or without LSE |
-| 257 to 1,024 tokens | At least 33 | Only when requesting LSE |
+| 257 to 1,024 tokens | At least 33 | When requesting LSE or using a narrow window |
 
 Set `FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD=0` to skip the native kernel
 or `=1` to try it on supported packed inputs regardless of length. The
@@ -154,10 +160,18 @@ or the batch falls outside its thresholds, FA2 tries the grouped path.
 ### Native packed backward
 
 For FP16 or BF16 with padded head dimension 64 or 128, FA2 selects
-[native packed backward](../../flash_attn/mps/metal_backward.py) when
-there are **at least eight distinct (Q length, KV length) pairs** and
-neither side exceeds **256 tokens** in any sequence. This works above
-32 pairs. Asking for LSE can extend the forward range only.
+[native packed backward](../../flash_attn/mps/metal_backward.py) for
+the following batches. The longest sequence counts both Q and KV.
+Requesting LSE only affects forward selection.
+
+| Longest sequence | Distinct (Q length, KV length) pairs | Native backward |
+| --- | --- | --- |
+| Up to 256 tokens | At least 8 | All supported masks |
+| 257 to 512 tokens | At least 33 | Narrow windows, plus causal attention at dimension 64 |
+| 513 to 1,024 tokens | At least 33 | Narrow windows |
+
+See the [longer packed benchmarks](BENCHMARKS.md#longer-packed-batches)
+for results with local and causal attention.
 
 Two Metal attention dispatches cover the entire batch.
 
@@ -166,11 +180,17 @@ Two Metal attention dispatches cover the entire batch.
 2. The second uses those statistics to compute dK and dV. Each KV head
    accumulates all of its query heads' contributions in FP32.
 
-Each head stores its documents consecutively. The kernels use the offsets
-to restrict reads and writes to one document, even on partial tiles. Each
-sequence gets its own bottom-right mask alignment. The host validates
-offsets and makes contiguous copies for the kernels as needed. Gradients
-are copied into the original FA2 buffers, including strided KV and QKV views.
+For narrow windows above 256 tokens, backward reads contiguous Q, K, V
+and output gradients in their original `[token, head, feature]` layout.
+It streams 32 rows at a time for both head dimensions. Other packed
+batches store each head's tokens consecutively for repeated reads.
+Both passes start at the first eight-row tile that can contribute.
+
+The kernels use offsets to restrict reads and writes to one document,
+even on partial tiles. Each sequence gets its own bottom-right mask
+alignment. The host validates offsets and makes contiguous copies for
+the kernels as needed. Gradients are copied into the original FA2 buffers,
+including strided KV and QKV views.
 Temporary storage grows with the number of packed tokens.
 
 Use `FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD=0` to restore the prior
@@ -397,10 +417,13 @@ rounding differences on partial tiles.
 
 ## Verification
 
-On macOS with PyTorch 2.16.0 and Python 3.12, 955 CPU/MPS tests passed,
-followed by two additional regression cases for sink gradients on padded
-batches. The following upstream FA2 selection also passed all 109 cases.
-Run from the repository root after installing both packages and pytest.
+With the longer packed kernels on an M4 Max, PyTorch 2.16.0 and Python
+3.12, all 1,720 CPU/MPS tests passed. A separate selection of 44 upstream
+FA2 cases covering packed QKV and zero-length sequences passed with
+automatic dispatch and again with both native packed switches set to `1`.
+
+The broader upstream selection below passed all 109 cases in an earlier
+run. Run from the repository root after installing both packages and pytest.
 
 ```sh
 python -m pytest -q tests/mps

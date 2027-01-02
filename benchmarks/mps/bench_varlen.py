@@ -14,6 +14,7 @@ Usage:
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed  # grouped and irregular FA2
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native # packed forward, add --auto-first to reverse
     PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native-backward # packed training
+    PYTHONPATH=. python benchmarks/mps/bench_varlen.py --long # longer packed training
 """
 
 import os
@@ -368,9 +369,58 @@ def native_backward_bench(auto_first=False):
                     bench(label, train, iters=7)
 
 
+def long_bench(auto_first=False):
+    """Alternate paired public FA2 training calls above the grouped dispatch cap."""
+    print(f"PyTorch {torch.__version__}, 40 length pairs, 8 query heads, 2 KV heads")
+    for dim in (64, 128):
+        for dtype in (torch.float16, torch.bfloat16):
+            cases = [(512, False), (1024, False)]
+            if dim == 64:
+                cases.append((512, True))
+            for longest, causal in cases:
+                qlens = list(range(longest - 39, longest + 1))
+                klens = qlens if dtype == torch.float16 else qlens[::-1]
+                window = (-1, -1) if causal else (64, 8)
+                inputs, forward = packed_inputs(
+                    dim, qlens, klens, causal, window, training=True, dtype=dtype
+                )
+                grad = torch.randn_like(inputs[0])
+
+                def train():
+                    return torch.autograd.grad(forward(), inputs, grad)
+
+                print(
+                    f"{dtype} dim={dim} Q={qlens[0]}..{qlens[-1]} KV={klens[0]}..{klens[-1]} "
+                    f"causal={causal} window={window}"
+                )
+                torch.mps.empty_cache()
+                times = {"0": [], "auto": []}
+                modes = list(times)
+                if auto_first:
+                    modes.reverse()
+                for i in range(10):
+                    for mode in modes:
+                        with patch.dict(
+                            os.environ,
+                            FLASH_ATTENTION_MPS_METAL_FORWARD="auto",
+                            FLASH_ATTENTION_MPS_METAL_BACKWARD="auto",
+                            FLASH_ATTENTION_MPS_METAL_VARLEN_FORWARD=mode,
+                            FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD=mode,
+                        ):
+                            sample = time_op(train, iters=1, warmup=0)
+                            if i >= 3:
+                                times[mode].extend(sample)
+                    modes.reverse()
+                for mode, label in (("0", "previous"), ("auto", "automatic")):
+                    med, iqr = median_iqr(times[mode])
+                    print(f"  {label} {med * 1e3:.2f} ms (iqr {iqr * 1e3:.2f}, n=7)")
+
+
 if __name__ == "__main__":
     sync()
-    if "--native-backward" in sys.argv:
+    if "--long" in sys.argv:
+        long_bench("--auto-first" in sys.argv)
+    elif "--native-backward" in sys.argv:
         native_backward_bench(auto_first="--auto-first" in sys.argv)
     elif "--native" in sys.argv:
         native_bench(auto_first="--auto-first" in sys.argv)

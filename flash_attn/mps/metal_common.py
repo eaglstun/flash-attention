@@ -21,6 +21,18 @@ inline thread float2& pair_of(thread Tile& a) {
     return reinterpret_cast<thread float2&>(a.thread_elements());
 }
 
+// Each packed fragment is guarded independently. Round down to just
+// eight rows so a narrow window skips fully masked leading fragments.
+// Dense loads rely on padding through the end of a complete B-row block.
+inline uint window_start(uint base, int before) {
+#ifdef VARLEN
+    constexpr uint alignment = 8;
+#else
+    constexpr uint alignment = B;
+#endif
+    return uint(max(0, int(base) - before)) / alignment * alignment;
+}
+
 // Packed inputs have no padding between documents. Only the last
 // partial fragment needs lane-wise loads. Never fetch another document's
 // values, even when its attention weights would be zero.
@@ -121,6 +133,12 @@ def window_bounds(length, kv_length, causal, window_size):
     diagonal = length == kv_length and right == 0
     windowed = left < kv_length - 1 or (right < length - 1 and not diagonal)
     return left, right, windowed
+
+
+def narrow_packed_window(max_q, max_k, bounds):
+    """Check the window span against the smaller of the two packed length maxima."""
+    left, right, windowed = bounds
+    return max(max_q, max_k) > 256 and windowed and left + right + 1 <= min(max_q, max_k) // 4
 
 
 def compile_kernel(source, name, dtype, dim, block_rows, has_tail, windowed, *, varlen=False):

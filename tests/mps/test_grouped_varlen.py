@@ -237,7 +237,7 @@ def test_native_irregular(monkeypatch, calls, dtype, dim, causal, window):
     cuk = torch.cat([cuq[:1], _offsets(klens)])[1:]
     launches = []
     kernel = metal_forward._varlen_kernel(dtype, dim)
-    backward_kernel = metal_backward._varlen_kernel(dtype, dim)
+    backward_kernel = metal_backward._varlen_kernel(dtype, dim, False)
 
     def record_backward(*args, **kwargs):
         launches.append(kwargs["threads"])
@@ -318,7 +318,12 @@ def test_native_policy(lengths, lse, expected):
     q = torch.empty(sum(lengths), 1, 64, device="meta")
     cu = torch.tensor([0, *lengths]).cumsum(0)
     layout = varlen.varlen_layout(q, q, cu, cu)
-    assert metal_varlen._prefer_native(layout, lse, max(lengths), max(lengths)) is expected
+    assert (
+        metal_varlen._prefer_native(
+            layout, lse, max(lengths), max(lengths), causal=False, window_size=(-1, -1)
+        )
+        is expected
+    )
 
 
 def test_native_unavailable(monkeypatch, calls):
@@ -397,9 +402,100 @@ def test_native_backward_fallback(monkeypatch, calls, count):
     expected = run("0", "auto")
     assert probes == []
     actual = run("auto", "auto")
-    assert probes == [(torch.float16, 64)]
+    assert probes == [(torch.float16, 64, False)]
     assert calls == ([("dense_backward", 1, n, n) for n in lengths] if count <= 32 else [])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     disabled = run("1", "0")
     assert not calls and len(probes) == 1
     assert torch.isfinite(disabled).all()
+
+
+@pytest.mark.parametrize(
+    "count,longest,causal,window,dim,expected",
+    [
+        (32, 512, False, (64, 8), 64, False),
+        (33, 257, False, (55, 8), 128, True),
+        (33, 257, False, (56, 8), 64, False),
+        (33, 1024, True, (255, -1), 128, True),
+        (33, 1024, False, (255, 1), 64, False),
+        (33, 1025, False, (16, 8), 64, False),
+        (33, 512, True, (-1, -1), 64, True),
+        (33, 513, True, (-1, -1), 64, False),
+        (33, 512, True, (-1, -1), 128, False),
+        (33, 512, False, (-1, -1), 64, False),
+    ],
+)
+def test_long_backward_policy(count, longest, causal, window, dim, expected):
+    lengths = list(range(longest - count + 1, longest + 1))
+    q = torch.empty(sum(lengths), 1, dim, device="meta")
+    cu = torch.tensor([0, *lengths]).cumsum(0)
+    layout = varlen.varlen_layout(q, q, cu, cu)
+    assert (
+        metal_varlen._prefer_native(
+            layout, False, longest, longest, causal=causal, window_size=window, backward_dim=dim
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dim", [64, 128])
+def test_long_window(monkeypatch, calls, dtype, dim):
+    """Check partial tiles, GQA head strides, and both signs of the mask shift."""
+    for flag in (FORWARD, BACKWARD, NATIVE, NATIVE_BACKWARD):
+        monkeypatch.delenv(flag, raising=False)
+    torch.manual_seed(243)
+    qlens = [*range(1, 32), 257, 1024]
+    klens = [*range(31, 0, -1), 363, 689]
+    window = (64, 8)
+    inputs = [
+        torch.randn(sum(lengths), h, dim).to(dtype)
+        for lengths, h in ((qlens, 4), (klens, 2), (klens, 2))
+    ]
+    grad = torch.randn_like(inputs[0])
+    q, k, v = (x.to("mps") for x in inputs)
+    # Exercise both contiguous tensors and the strided packed KV views.
+    if dtype == torch.bfloat16:
+        leaves = (q.requires_grad_(), torch.stack([k, v], 1).requires_grad_())
+        fn = flash_attn_varlen_kvpacked_func
+    else:
+        leaves = tuple(x.requires_grad_() for x in (q, k, v))
+        fn = flash_attn_varlen_func
+    out = fn(
+        *leaves,
+        _offsets(qlens),
+        _offsets(klens),
+        1024,
+        1024,
+        window_size=window,
+        softmax_scale=0.17,
+    )
+    grads = torch.autograd.grad(out, leaves, grad.to("mps"))
+    if len(leaves) == 2:
+        grads = (grads[0], *grads[1].unbind(1))
+    assert calls == [
+        (name, len(qlens), sum(qlens), sum(klens)) for name in ("varlen_forward", "varlen_backward")
+    ]
+    ref, _ = _reference([x.float() for x in inputs], grad, qlens, klens, False, window)
+    pt, _ = _reference(inputs, grad, qlens, klens, False, window)
+    for name, actual, expected, baseline in zip(("out", "dq", "dk", "dv"), (out, *grads), ref, pt):
+        check_tensor_budget(name, actual, expected.to(dtype), baseline, dtype)
+
+
+def test_long_causal_backward_only(monkeypatch, calls):
+    """Unbounded causal attention at dimension 64 keeps the no-LSE PyTorch forward."""
+    for flag in (FORWARD, BACKWARD, NATIVE, NATIVE_BACKWARD):
+        monkeypatch.delenv(flag, raising=False)
+    torch.manual_seed(424)
+    lengths = [*range(1, 33), 512]
+    cu = _offsets(lengths)
+    x = torch.randn(sum(lengths), 3, 2, 64, dtype=torch.float16)
+    leaf = x.to("mps").requires_grad_()
+    out = flash_attn_varlen_qkvpacked_func(leaf, cu, 512, causal=True, softmax_scale=0.17)
+    grad = torch.randn_like(x[:, 0])
+    (dx,) = torch.autograd.grad(out, leaf, grad.to("mps"))
+    assert calls == [("varlen_backward", len(lengths), sum(lengths), sum(lengths))]
+    ref, _ = _reference(x.float().unbind(1), grad, lengths, lengths, True, (-1, -1))
+    pt, _ = _reference(x.unbind(1), grad, lengths, lengths, True, (-1, -1))
+    for name, actual, expected, baseline in zip(("dq", "dk", "dv"), dx.unbind(1), ref[1:], pt[1:]):
+        check_tensor_budget(name, actual, expected.half(), baseline, x.dtype)

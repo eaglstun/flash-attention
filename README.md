@@ -113,6 +113,12 @@ of 128 to 191 tokens took about 1.25 ms at head dimension 64, down from
 took 6.3–8.4 ms with native Metal backward and 13.2–16.6 ms with PyTorch
 backward. FA2 selects each pass automatically.
 
+With 33 or more distinct query and key length pairs, FA2 can also train
+on [packed documents up to 1,024 tokens](docs/apple_silicon/BENCHMARKS.md#longer-packed-batches)
+using narrow sliding windows. For example, `window_size=(64, 8)` lets each
+query see up to 64 earlier keys, the aligned key and eight later keys
+within its own document.
+
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
 window_size=(256, 0))`. Each query can see the aligned key and up to 256
 earlier keys. Both Metal kernels skip blocks outside that window. On an
