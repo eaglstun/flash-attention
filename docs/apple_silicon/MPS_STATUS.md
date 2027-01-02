@@ -23,7 +23,8 @@ and skips the CUDA extension and submodules.
 The MPS backend shares a PyTorch implementation across FA2 and FA4 in
 `flash_attn/mps/core.py`. FA2 can independently select a
 [fused Metal forward](#fused-metal-forward) and [backward](#fused-metal-backward)
-for long dense sequences. Both paths accumulate in fp32 and use CPU
+for long dense sequences. Short [packed batches](#mixed-length-packed-batches)
+also have native forward and backward kernels. Both passes accumulate in fp32 and use CPU
 references for gradient tests in `tests/mps/`.
 
 For standard masks the PyTorch forward computes `out` with PyTorch SDPA and any
@@ -150,6 +151,35 @@ default is `auto`. The global `FLASH_ATTENTION_MPS_METAL_FORWARD=0` disables
 both native and grouped Metal forward. If the native kernel is unavailable
 or the batch falls outside its thresholds, FA2 tries the grouped path.
 
+### Native packed backward
+
+For FP16 or BF16 with padded head dimension 64 or 128, FA2 selects
+[native packed backward](../../flash_attn/mps/metal_backward.py) when
+there are **at least eight distinct (Q length, KV length) pairs** and
+neither side exceeds **256 tokens** in any sequence. This works above
+32 pairs. Asking for LSE can extend the forward range only.
+
+Two Metal attention dispatches cover the entire batch.
+
+1. The first computes dQ and saves the maximum score, reciprocal softmax
+   denominator and gradient correction for each query and head.
+2. The second uses those statistics to compute dK and dV. Each KV head
+   accumulates all of its query heads' contributions in FP32.
+
+Each head stores its documents consecutively. The kernels use the offsets
+to restrict reads and writes to one document, even on partial tiles. Each
+sequence gets its own bottom-right mask alignment. The host validates
+offsets and makes contiguous copies for the kernels as needed. Gradients
+are copied into the original FA2 buffers, including strided KV and QKV views.
+Temporary storage grows with the number of packed tokens.
+
+Use `FLASH_ATTENTION_MPS_METAL_VARLEN_BACKWARD=0` to restore the prior
+grouped or PyTorch selection. Set it to `1` to try the native path outside
+the measured length thresholds. The default is `auto`.
+`FLASH_ATTENTION_MPS_METAL_BACKWARD=0` disables both Metal backward paths.
+If the native shader or its lane layout check is unavailable, FA2 tries
+grouped backward. See the [training benchmarks](BENCHMARKS.md#native-packed-backward).
+
 ### Grouped forward and backward
 
 [The grouped adapter](../../flash_attn/mps/metal_varlen.py) collects
@@ -169,9 +199,9 @@ lengths match within a group and either of these conditions holds.
 
 Other groups use the dense thresholds for that pass. Setting its Metal
 switch to `1` bypasses those performance thresholds. Grouped dispatch is
-limited to 32 distinct length pairs. Above that limit, **backward uses
-PyTorch** even when native forward runs. If any group cannot run, PyTorch
-recomputes the whole pass. See the [grouped benchmarks](BENCHMARKS.md#mixed-length-packed-batches).
+limited to 32 distinct length pairs. Above that limit, a pass that cannot
+use its native packed kernel runs on PyTorch. If any group cannot run,
+PyTorch recomputes the whole pass. See the [grouped benchmarks](BENCHMARKS.md#mixed-length-packed-batches).
 
 ## Fused Metal forward
 
@@ -234,7 +264,7 @@ K and V directly. The dK/dV pass sums each group's contributions in fp32
 before writing one pair of gradients per KV head. This avoids expanding the
 KV tensors or storing per-query-head copies of their gradients.
 
-For **sliding windows**, Metal runs by default when both sequences have
+For dense **sliding windows**, Metal runs by default when both sequences have
 at least 1,024 tokens and the window spans at most half the shorter length,
 at either head dimension. Count the aligned key in the span
 (`left + 1 + right`). FA2 treats negative radii as unbounded and
@@ -282,7 +312,7 @@ The first dispatch computes dQ and three fp32 statistics per query. The
 second computes dK and dV. Each gradient element has one writer. Temporary
 storage grows linearly with sequence length.
 
-The backward rounds Q and KV lengths up independently to match its
+Dense backward rounds Q and KV lengths up independently to match its
 streaming block size. Dimension 64 uses 8 × 32 tiles. Dimension 128 packs
 its four inputs into contiguous 8 × 8 tiles and streams 64 rows at a time,
 including the final partial block. Each pass masks padding before

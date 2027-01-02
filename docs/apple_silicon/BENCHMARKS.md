@@ -1,6 +1,7 @@
 # FlashAttention on Apple Silicon — Benchmarks
 
-See [native packed forward](#native-packed-forward), [grouped](#mixed-length-packed-batches) and
+See [native packed backward](#native-packed-backward), [native packed forward](#native-packed-forward),
+[grouped](#mixed-length-packed-batches) and
 [uniform packed batches](#uniform-packed-batches) for FA2 varlen timings,
 [head dimension 128 tuning](#tuning-head-dimension-128) for dense Metal
 comparisons and [Phase 3d](#phase-3d--fa2-training) for earlier training results.
@@ -1109,8 +1110,8 @@ trial increased training time from 98.21 to 112.95 ms.
 In a separate experiment with the group limit raised, 64 distinct lengths
 from 128 through 191 took 15.00–15.12 ms for local training versus
 14.79–15.73 ms on PyTorch. The grouped adapter caps dispatch at 32 groups to
-bound launch overhead. The [native packed forward](#native-packed-forward)
-below handles many short, distinct lengths in one attention dispatch.
+bound launch overhead. For many short, distinct lengths the native packed
+kernels below use one forward and two backward attention dispatches.
 
 ```sh
 PYTHONPATH=. python benchmarks/mps/bench_varlen.py --mixed
@@ -1159,3 +1160,58 @@ stay on the existing path.
 PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native
 PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native --auto-first
 ```
+
+### Native packed backward
+
+For 64 documents of 128 through 191 tokens on an M4 Max, FP16 causal
+attention at head dimension 64 took **6.31–8.40 ms** for forward and
+backward together. The same forward with PyTorch backward took
+**13.23–16.59 ms**. FA2 used one attention dispatch for forward and two
+for backward. The timings include packing, reading offsets and copying
+gradients into the destination buffers.
+
+The benchmark calls `flash_attn_varlen_func` and `torch.autograd.grad`
+with eight query heads and two KV heads on PyTorch 2.16.0. Each integer
+length in the range occurs once. Cross-attention reverses the KV lengths.
+Local uses `window_size=(32, 8)`. Both modes use the same native forward
+without requesting LSE. Previous disables only native backward, so the
+16-document case uses grouped Metal backward and the 64-document cases
+use PyTorch backward. Auto uses the [new selection rules](MPS_STATUS.md#native-packed-backward).
+
+Each range spans the medians of two runs in opposite measurement orders.
+Each run used three warmups and seven synchronized calls. Times are in
+milliseconds.
+
+| Head dim | Type | Q lengths | Mask | Previous | Auto |
+| ---: | --- | --- | --- | ---: | ---: |
+| 64 | FP16 | 128–143 | Causal | 5.62–5.96 | 2.80–6.06 |
+| 64 | FP16 | 128–191 | Causal | 13.23–16.59 | 6.31–8.40 |
+| 64 | FP16 | 128–191 | Local | 12.26–13.91 | 4.06–4.41 |
+| 64 | BF16 | 128–191 | Causal cross | 13.45–13.85 | 5.22–5.27 |
+| 64 | BF16 | 1–64 | Full | 4.94–5.10 | 1.72–1.81 |
+| 128 | FP16 | 128–143 | Causal | 9.38–9.67 | 3.80–3.91 |
+| 128 | FP16 | 128–191 | Causal | 24.22–25.39 | 13.54–14.25 |
+| 128 | FP16 | 128–191 | Local | 26.47–28.29 | 14.25–14.53 |
+| 128 | BF16 | 128–191 | Causal cross | 32.59–33.54 | 17.97–21.08 |
+| 128 | BF16 | 1–64 | Full | 9.98–10.54 | 4.23–4.59 |
+
+The 16-document FP16 case at dimension 64 was slower in one run.
+In a follow-up with 31 paired measurements alternating the order,
+native backward won all 31 pairs, with medians of 2.24 ms versus 4.96 ms.
+Longer sequences can favor PyTorch. For 64 lengths from 320 to 383,
+forcing native backward on FP16 full attention at dimension 128 took
+69.23 ms versus 53.41 ms with the previous path. Automatic selection
+keeps the previous path there.
+
+```sh
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native-backward
+PYTHONPATH=. python benchmarks/mps/bench_varlen.py --native-backward --auto-first
+```
+
+A separate training check included a linear projection from 32 features,
+four query heads, one KV head, causal attention, a squared-error loss and
+an SGD update. Both runs started from identical weights and used the same
+64 documents of 128 through 191 tokens. Over ten steps the loss decreased
+at every step and gradients stayed finite. Median step time after three
+warmups fell from 12.03 to 6.77 ms for FP16 self-attention at dimension 64
+and from 16.04 to 9.89 ms for BF16 cross-attention at dimension 128.

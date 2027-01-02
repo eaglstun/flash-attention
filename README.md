@@ -22,7 +22,8 @@ keep calling `flash_attn_func(q, k, v)`.
   windows, grouped-query and multi-query attention, and cross-attention
   with different query and key lengths.
 - **Mixed-length documents.** FlashAttention-2 can process dozens of short
-  documents in [one Metal forward pass](docs/apple_silicon/MPS_STATUS.md#native-packed-forward).
+  documents with [one Metal launch for forward](docs/apple_silicon/MPS_STATUS.md#native-packed-forward)
+  and [two for backward](docs/apple_silicon/MPS_STATUS.md#native-packed-backward).
   Each document sees only its own tokens. (Pack a cookbook with a
   detective novel and the detective still can’t see the recipe.)
 
@@ -108,7 +109,9 @@ FA2 can process dozens of short documents in a single Metal forward call.
 Each document sees only its own tokens, and results stay in the original
 order. On an M4 Max, [causal forward for 64 documents](docs/apple_silicon/BENCHMARKS.md#native-packed-forward)
 of 128 to 191 tokens took about 1.25 ms at head dimension 64, down from
-4.5 ms. Backward still uses grouped Metal or PyTorch.
+4.5 ms. For the same batch, [forward and backward together](docs/apple_silicon/BENCHMARKS.md#native-packed-backward)
+took 6.3–8.4 ms with native Metal backward and 13.2–16.6 ms with PyTorch
+backward. FA2 selects each pass automatically.
 
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
 window_size=(256, 0))`. Each query can see the aligned key and up to 256

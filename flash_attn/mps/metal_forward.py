@@ -5,32 +5,17 @@ import os
 
 import torch
 
-from flash_attn.mps.metal_common import compile_kernel, pack_tiles, padded_length, window_bounds
+from flash_attn.mps.metal_common import (
+    compile_kernel,
+    contiguous_buffer,
+    packed_offsets,
+    pack_tiles,
+    padded_length,
+    window_bounds,
+)
 
 
 _SOURCE = r"""
-// Packed inputs have no padding between documents. Only the last
-// partial fragment needs lane-wise loads. Never fetch another document's
-// values, even when its attention weights would be zero.
-template<bool Transpose = false>
-inline void load_fragment(thread InputTile& tile, device const INPUT_TYPE* src,
-                          uint first, uint length, ulong stride, ulong pitch, uint lane) {
-#ifdef VARLEN
-    if (first + 8 > length) {
-        const uint r = row(lane), c = col(lane);
-        #pragma unroll
-        for (uint i = 0; i < 2; ++i) {
-            const uint token = first + (Transpose ? c + i : r);
-            const uint channel = Transpose ? r : c + i;
-            tile.thread_elements()[i] = token < length
-                ? src[token * stride + channel] : INPUT_TYPE(0);
-        }
-        return;
-    }
-#endif
-    simdgroup_load(tile, src + first * stride, pitch, ulong2(0), Transpose);
-}
-
 // Each SIMD group processes one or two 8-row query tiles, rescaling
 // the numerator and denominator to the same running maximum.
 kernel void FORWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
@@ -215,9 +200,9 @@ def _kernel(dtype, dim, block_rows, tail, masked):
 
 @functools.lru_cache(maxsize=4)
 def _varlen_kernel(dtype, dim):
-    source = "#define VARLEN 1\n" + _SOURCE.replace("FORWARD_NAME", "varlen_forward")
+    source = _SOURCE.replace("FORWARD_NAME", "varlen_forward")
     return compile_kernel(
-        source, "varlen_forward", dtype, dim, 64 if dim == 128 else 32, True, True
+        source, "varlen_forward", dtype, dim, 64 if dim == 128 else 32, True, True, varlen=True
     )
 
 
@@ -225,12 +210,7 @@ def _pack(x, rows):
     """Keep BSHD strides for contiguous inputs and pad only the final tile."""
     if x.shape[1] != rows:
         return torch.nn.functional.pad(x, (0, 0, 0, 0, 0, rows - x.shape[1])).contiguous()
-    return _contiguous(x)
-
-
-def _contiguous(x):
-    x = x.contiguous()
-    return x.clone() if x.storage_offset() else x
+    return contiguous_buffer(x)
 
 
 def use_by_default(nq, nk, bounds, need_lse):
@@ -323,17 +303,14 @@ def varlen_forward(
     left, right, _ = window_bounds(max_q, max_k, causal, window_size)
     out = q.new_empty(q.shape)
     lse = q.new_empty((heads, total_q) if need_lse else (1,), dtype=torch.float32)
-    offsets_q = _contiguous(cu_q.to(device=q.device, dtype=torch.int32))
-    offsets_k = (
-        offsets_q if cu_k is cu_q else _contiguous(cu_k.to(device=q.device, dtype=torch.int32))
-    )
+    offsets_q, offsets_k = packed_offsets(cu_q, cu_k, q.device)
     # One grid row per sequence and query head. SIMD groups beyond
     # the sequence's final query exit before loading any fragments.
     threads = 64 if dim == 128 else 128
     kernel(
-        _contiguous(q),
-        _contiguous(k),
-        _contiguous(v),
+        contiguous_buffer(q),
+        contiguous_buffer(k),
+        contiguous_buffer(v),
         out,
         lse,
         [total_q, heads, kv_heads, left, right, int(need_lse)],

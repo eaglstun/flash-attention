@@ -21,13 +21,45 @@ inline thread float2& pair_of(thread Tile& a) {
     return reinterpret_cast<thread float2&>(a.thread_elements());
 }
 
+// Packed inputs have no padding between documents. Only the last
+// partial fragment needs lane-wise loads. Never fetch another document's
+// values, even when its attention weights would be zero.
+template<bool Transpose = false>
+inline void load_fragment(thread InputTile& tile, device const INPUT_TYPE* src,
+                          uint first, uint length, ulong stride, ulong pitch, uint lane) {
+#ifdef VARLEN
+    if (first + 8 > length) {
+        const uint r = row(lane), c = col(lane);
+        #pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+            const uint token = first + (Transpose ? c + i : r);
+            const uint channel = Transpose ? r : c + i;
+            tile.thread_elements()[i] = token < length
+                ? src[token * stride + channel] : INPUT_TYPE(0);
+        }
+        return;
+    }
+#endif
+    simdgroup_load(tile, src + first * stride, pitch, ulong2(0), Transpose);
+}
+
 kernel void check_layout(device float* dst [[buffer(0)]],
+#ifdef VARLEN
+                         device INPUT_TYPE* tail [[buffer(1)]],
+#endif
                          uint lane [[thread_index_in_simdgroup]],
                          uint width [[threads_per_simdgroup]]) {
     if (width != 32) return;
     Tile a;
     pair_of(a) = float2(0, 1) + float(8 * row(lane) + col(lane));
     simdgroup_store(a, dst, 8);
+#ifdef VARLEN
+    // Guard direct lane access in the low-precision tail loads as well.
+    InputTile b;
+    b.thread_elements()[0] = INPUT_TYPE(8 * row(lane) + col(lane));
+    b.thread_elements()[1] = INPUT_TYPE(8 * row(lane) + col(lane) + 1);
+    simdgroup_store(b, tail, 8);
+#endif
 }
 
 inline float row_max(float x) {
@@ -45,6 +77,19 @@ inline float2 row_sum(float2 x) {
 def padded_length(length, multiple=32):
     # By default, four SIMD groups of eight rows form a threadgroup.
     return (length + multiple - 1) // multiple * multiple
+
+
+def contiguous_buffer(x):
+    x = x.contiguous()
+    return x.clone() if x.storage_offset() else x
+
+
+def packed_offsets(cu_q, cu_k, device):
+    offsets_q = contiguous_buffer(cu_q.to(device=device, dtype=torch.int32))
+    offsets_k = (
+        offsets_q if cu_k is cu_q else contiguous_buffer(cu_k.to(device=device, dtype=torch.int32))
+    )
+    return offsets_q, offsets_k
 
 
 def pack_tiles(x, rows):
@@ -78,15 +123,16 @@ def window_bounds(length, kv_length, causal, window_size):
     return left, right, windowed
 
 
-def compile_kernel(source, name, dtype, dim, block_rows, has_tail, windowed):
+def compile_kernel(source, name, dtype, dim, block_rows, has_tail, windowed, *, varlen=False):
     """Compile a specialized kernel and verify the device's lane layout before use."""
     if not hasattr(torch.mps, "compile_shader"):
         return None
     try:
         # Specialize both the row stride and fragment counts at compile time.
         input_type = "half" if dtype == torch.float16 else "bfloat"
+        prefix = "#define VARLEN 1\n" if varlen else ""
         source = (
-            (_HEADER + source)
+            (prefix + _HEADER + source)
             .replace("INPUT_TYPE", input_type)
             .replace("HEAD_DIM", str(dim))
             .replace("BLOCK_ROWS", str(block_rows))
@@ -101,7 +147,7 @@ def compile_kernel(source, name, dtype, dim, block_rows, has_tail, windowed):
     except (SyntaxError, RuntimeError):
         return None
     probe = torch.full((64,), -1.0, device="mps", dtype=torch.float32)
-    check(probe, threads=32, group_size=32)
-    if torch.equal(probe.cpu(), torch.arange(64, device="cpu", dtype=torch.float32)):
-        return kernel
-    return None
+    probes = [probe, probe.to(dtype)] if varlen else [probe]
+    check(*probes, threads=32, group_size=32)
+    expected = torch.arange(64, device="cpu", dtype=torch.float32)
+    return kernel if all(torch.equal(x.cpu(), expected) for x in probes) else None
