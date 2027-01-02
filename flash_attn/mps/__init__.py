@@ -8,8 +8,9 @@ thin seam adapters:
   (``fwd`` / ``bwd`` / ``varlen_fwd`` / ``varlen_bwd`` / ``fwd_kvcache``),
   selected by ``flash_attn/flash_attn_interface.py`` when MPS is the device.
 - ``fa4_backend.py`` — the ``flash_attn.cute`` public API twins, dispatched
-  from ``flash_attn/cute/interface.py`` above its autograd.Function so
-  autograd provides the backward.
+  from ``flash_attn/cute/interface.py`` before CUDA autograd.
+- ``metal_varlen.py`` — dispatch rules for native packed Metal kernels
+  shared by both APIs and the FA2 grouped dense path.
 - ``varlen.py`` — the differentiable per-sequence varlen driver both share.
 
 Feature matrix, deliberate divergences (masked-row ``lse`` sign per API

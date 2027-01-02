@@ -15,13 +15,13 @@ keep calling `flash_attn_func(q, k, v)`.
 
 - **Mac installation.** With MPS-enabled PyTorch, this fork skips the
   CUDA build. You don’t need the NVIDIA toolkit.
-- **Inference and training.** Both APIs compute attention and gradients on
-  MPS. FlashAttention-2 can select fused Metal kernels independently for
-  the forward and backward passes. Other supported cases use PyTorch.
+- **Inference and training.** Both APIs can run packed attention and its
+  gradients in Metal. FlashAttention-2 also accelerates dense attention.
+  Other supported cases use PyTorch on MPS.
 - **Attention options.** The Mac backend handles causal masks, sliding
   windows, grouped-query and multi-query attention, and cross-attention
   with different query and key lengths.
-- **Mixed-length documents.** FlashAttention-2 can process dozens of short
+- **Mixed-length documents.** Both APIs can process dozens of short
   documents with [one Metal launch for forward](docs/apple_silicon/MPS_STATUS.md#native-packed-forward)
   and [two for backward](docs/apple_silicon/MPS_STATUS.md#native-packed-backward).
   Each document sees only its own tokens. (Pack a cookbook with a
@@ -105,19 +105,25 @@ last key. If there are five queries and three keys, the first two queries
 see no keys and have zero output and zero query gradient.
 
 Use `flash_attn_varlen_func` for [mixed-length packed batches](docs/apple_silicon/MPS_STATUS.md#mixed-length-packed-batches).
-FA2 can process dozens of short documents in a single Metal forward call.
+Both APIs can process dozens of short documents in a single Metal forward call.
 Each document sees only its own tokens, and results stay in the original
-order. On an M4 Max, [causal forward for 64 documents](docs/apple_silicon/BENCHMARKS.md#native-packed-forward)
+order. On an M4 Max, [FA2 causal forward for 64 documents](docs/apple_silicon/BENCHMARKS.md#native-packed-forward)
 of 128 to 191 tokens took about 1.25 ms at head dimension 64, down from
 4.5 ms. For the same batch, [forward and backward together](docs/apple_silicon/BENCHMARKS.md#native-packed-backward)
 took 6.3–8.4 ms with native Metal backward and 13.2–16.6 ms with PyTorch
 backward. FA2 selects each pass automatically.
 
-With 33 or more distinct query and key length pairs, FA2 can also train
+With 33 or more distinct query and key length pairs, both APIs can train
 on [packed documents up to 1,024 tokens](docs/apple_silicon/BENCHMARKS.md#longer-packed-batches)
 using narrow sliding windows. For example, `window_size=(64, 8)` lets each
 query see up to 64 earlier keys, the aligned key and eight later keys
 within its own document.
+
+For [packed FA4 training](docs/apple_silicon/MPS_STATUS.md#fa4-packed-metal),
+import `flash_attn_varlen_func` from `flash_attn.cute` and pass the offsets
+by keyword. FA4 returns `(out, lse)`. With `return_lse=True`, your loss can
+use either output or both. The [Mac benchmarks](docs/apple_silicon/BENCHMARKS.md#fa4-packed-metal)
+include training with gradients through both outputs.
 
 For sliding-window attention, try `flash_attn_func(q, k, v, causal=True,
 window_size=(256, 0))`. Each query can see the aligned key and up to 256

@@ -1,4 +1,4 @@
-"""Tiled FA2 backward for dense and packed self-attention and cross-attention on MPS.
+"""Tiled backward for dense and packed self-attention and cross-attention on MPS.
 
 The dQ dispatch streams K/V and accumulates unnormalized softmax weights
 w = exp(score - row_max). With Z = sum(w) and dP = dout @ V.T, it computes
@@ -7,6 +7,8 @@ Only (row_max, 1/Z, delta) survive per query. The dK/dV dispatch streams
 Q/dout and uses these statistics to reconstruct P and dS = P * (dP - delta).
 For grouped and multi-query attention, each KV tile accumulates contributions
 from all its query heads in fp32 before storing the shared gradients.
+For a loss on FA4 log-sum-exp, the first pass subtracts dLSE from the
+shared delta. The extra score gradient is P * dLSE, with no change to dV.
 Neither dispatch needs the forward LSE or a sequence-by-sequence buffer.
 """
 
@@ -36,7 +38,7 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
                      device const INPUT_TYPE* c, device const INPUT_TYPE* e,
                      device float* dx, device float* dy, device float4* stats,
                      uint2 strides, uint2 lengths, bool causal, float scale, uint heads_per_kv,
-                     uint2 group, uint lane, int2 window, uint2 head_counts) {
+                     uint2 group, uint lane, int2 window, uint2 head_counts, float dlog) {
     const uint base = group.x * 8;
     const uint diagonal = base / B * B;
 #ifdef VARLEN
@@ -90,6 +92,8 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     // A complete group can lie before the first visible query or key.
     const int before = KV ? window.y : window.x;
     const int after = KV ? window.x : window.y;
+    const bool constant_weights = (HAS_TAIL && lengths.y == 1)
+                               || (HAS_WINDOW && before + after == 0);
     uint begin = causal && KV ? diagonal : 0;
     uint end = causal && !KV ? diagonal + B : n;
     if (HAS_WINDOW) {
@@ -162,6 +166,11 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
             for (uint l = 0; l < blocks; ++l) {
                 float2 s = pair_of(p[l]);
                 float2 dp = pair_of(ds[l]);
+#ifdef HAS_DLSE
+                // Constant weights give no output contribution to dQ/dK,
+                // but the single visible logit still contributes to LSE.
+                if (constant_weights) dp = float2(0);
+#endif
                 float2 w, dw;
                 if (KV) {
                     uint k = j + l * 8 + col(lane);
@@ -208,6 +217,9 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
         // KV) have zero probability mass and contribute no gradients.
         inv = HAS_WINDOW && total.x == 0.0f ? 0.0f : 1.0f / total.x;
         delta = total.y * inv;
+#ifdef HAS_DLSE
+        if (inv != 0) delta -= dlog;
+#endif
         if (col(lane) == 0 && r < owned)
             stats[r] = float4(m, inv, delta, 0);
     }
@@ -215,11 +227,10 @@ inline void backward(device const INPUT_TYPE* a, device const INPUT_TYPE* b,
     for (uint t = 0; t < tiles; ++t) {
         ulong offset = head * D + base * owned_row + t * 8;
         if (!KV) pair_of(acc[t]) -= delta * pair_of(aux[t]);
-        // One key or a zero-radius window gives constant softmax weights.
-        // Preserve exact zeros in dQ and dK.
-        if ((HAS_TAIL && lengths.y == 1) || (HAS_WINDOW && before + after == 0))
-            pair_of(acc[t]) = float2(0);
-        else pair_of(acc[t]) *= scale * inv;
+        pair_of(acc[t]) *= scale * inv;
+#ifndef HAS_DLSE
+        if (constant_weights) pair_of(acc[t]) = float2(0);
+#endif
 #ifdef VARLEN
         if (base + 8 > owned) {
             if (r < owned) {
@@ -252,6 +263,9 @@ kernel void BACKWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
 #ifdef VARLEN
                            device const int* cu_q [[buffer(10)]],
                            device const int* cu_k [[buffer(11)]],
+#endif
+#ifdef HAS_DLSE
+                           device const float* dlse [[buffer(12)]],
 #endif
                            uint2 tid [[thread_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
@@ -291,12 +305,20 @@ kernel void BACKWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
     const uint heads_per_kv = args[6];
     const int2 window = int2(args[7], args[8]);
 #endif
+    float dlog = 0;
+#ifdef HAS_DLSE
+    // Packed LSE is [query head, total queries]. The second pass
+    // consumes the adjusted delta from stats and never reads dLSE.
+    const uint r = group.x * 8 + row(lane);
+    if (!args[5] && r < lengths.x)
+        dlog = dlse[ulong(group.y) * strides.x + qs + r];
+#endif
     if (args[5])
         backward<true>(k, v, q, dout, dk, dv, stats, strides, lengths,
-                       causal, scale, heads_per_kv, group, lane, window, head_counts);
+                       causal, scale, heads_per_kv, group, lane, window, head_counts, dlog);
     else
         backward<false>(q, dout, k, v, dq, dv, stats, strides, lengths,
-                        causal, scale, heads_per_kv, group, lane, window, head_counts);
+                        causal, scale, heads_per_kv, group, lane, window, head_counts, dlog);
 }
 """
 
@@ -318,9 +340,11 @@ def _compile_kernel(dtype, dim, block_rows, has_tail, windowed):
     return compile_kernel(source, "dense_backward", dtype, dim, block_rows, has_tail, windowed)
 
 
-@functools.lru_cache(maxsize=8)
-def _varlen_kernel(dtype, dim, narrow):
+@functools.lru_cache(maxsize=16)
+def _varlen_kernel(dtype, dim, narrow, has_dlse=False):
     source = _SOURCE.replace("BACKWARD_NAME", "varlen_backward")
+    if has_dlse:
+        source = "#define HAS_DLSE 1\n" + source
     if narrow:
         source = "#define TOKEN_MAJOR 1\n" + source
     # Smaller blocks reduce masked work and the live score tiles at D=128.
@@ -424,7 +448,9 @@ def dense_backward(
     return tuple(x.transpose(1, 2) for x in outputs)
 
 
-def varlen_backward(dout, q, k, v, cu_q, cu_k, max_q, max_k, *, causal, softmax_scale, window_size):
+def varlen_backward(
+    dout, q, k, v, cu_q, cu_k, max_q, max_k, *, causal, softmax_scale, window_size, dlse=None
+):
     """Compute packed fp32 gradients in two dispatches for a validated layout."""
     total_q, heads, dim = q.shape
     total_k, kv_heads, _ = k.shape
@@ -443,10 +469,17 @@ def varlen_backward(dout, q, k, v, cu_q, cu_k, max_q, max_k, *, causal, softmax_
     bounds = window_bounds(max_q, max_k, causal, window_size)
     left, right, _ = bounds
     narrow = narrow_packed_window(max_q, max_k, bounds)
-    kernel = _varlen_kernel(q.dtype, dim, narrow)
+    if dlse is not None:
+        if dlse.shape != (heads, total_q) or dlse.device != q.device or dlse.dtype != torch.float32:
+            return None
+        kernel = _varlen_kernel(q.dtype, dim, narrow, True)
+    else:
+        kernel = _varlen_kernel(q.dtype, dim, narrow)
     if kernel is None:
         return None
-    offsets = packed_offsets(cu_q, cu_k, q.device)
+    metadata = packed_offsets(cu_q, cu_k, q.device)
+    if dlse is not None:
+        metadata = (*metadata, contiguous_buffer(dlse))
     # Narrow windows have fewer reads to amortize a transpose. Keep FA2
     # order there and reuse contiguous inputs, including the upstream gradient.
     inputs = [contiguous_buffer(t if narrow else t.transpose(0, 1)) for t in (q, k, v, dout)]
@@ -459,7 +492,7 @@ def varlen_backward(dout, q, k, v, cu_q, cu_k, max_q, max_k, *, causal, softmax_
             stats,
             [total_q, total_k, heads, kv_heads, left, kv, right],
             float(softmax_scale if softmax_scale is not None else dim**-0.5),
-            *offsets,
+            *metadata,
             threads=(padded_length(rows) // 8 * 32, batch * h),
             group_size=(128, 1),
         )

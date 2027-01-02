@@ -1,4 +1,4 @@
-"""FA2 dense and packed MPS forward with online fp32 softmax and optional log-sum-exp."""
+"""Dense and packed MPS forward with online fp32 softmax and optional log-sum-exp."""
 
 import functools
 import os
@@ -45,6 +45,7 @@ kernel void FORWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
     const int before = min(int(args[3]), int(nk) - 1) - shift;
     const int after = min(int(args[4]), int(nq) - 1) + shift;
     const bool write_lse = args[5];
+    const float empty_lse = args[6] ? -INFINITY : INFINITY;
     const ulong lse_start = ulong(head) * args[0] + q_start;
     const ulong out_start = q_start;
 #else
@@ -54,6 +55,7 @@ kernel void FORWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
     const ulong q_start = ulong(batch) * args[4], k_start = ulong(batch) * args[5];
     const int before = args[6], after = args[7];
     const bool write_lse = args[8];
+    constexpr float empty_lse = INFINITY;
     const ulong lse_start = ulong(tid.y) * nq;
     const ulong out_start = ulong(batch) * nq;
 #endif
@@ -179,7 +181,7 @@ kernel void FORWARD_NAME(device const INPUT_TYPE* q [[buffer(0)]],
         if (r >= nq) continue;
         const float inv = total == 0 ? 0 : 1.0f / total;
         if (write_lse && col(lane) == 0)
-            lse[lse_start + r] = total == 0 ? INFINITY : m[i] + log(total);
+            lse[lse_start + r] = total == 0 ? empty_lse : m[i] + log(total);
         device INPUT_TYPE* dest = out + (out_start + r) * qstride + head * D + col(lane);
         #pragma unroll
         for (uint t = 0; t < tiles; ++t) {
@@ -279,7 +281,19 @@ def dense_forward(q, k, v, *, causal, softmax_scale, window_size, need_lse, grou
 
 
 def varlen_forward(
-    q, k, v, cu_q, cu_k, max_q, max_k, *, causal, softmax_scale, window_size, need_lse
+    q,
+    k,
+    v,
+    cu_q,
+    cu_k,
+    max_q,
+    max_k,
+    *,
+    causal,
+    softmax_scale,
+    window_size,
+    need_lse,
+    negative_empty_lse=False,
 ):
     """Run one attention dispatch for validated, fully used packed sequences."""
     total_q, heads, dim = q.shape
@@ -313,7 +327,7 @@ def varlen_forward(
         contiguous_buffer(v),
         out,
         lse,
-        [total_q, heads, kv_heads, left, right, int(need_lse)],
+        [total_q, heads, kv_heads, left, right, int(need_lse), int(negative_empty_lse)],
         float(softmax_scale if softmax_scale is not None else dim**-0.5),
         offsets_q,
         offsets_k,
